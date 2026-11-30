@@ -22,6 +22,7 @@
 #include "shader_recompiler/ir/reg.h"
 #include "shader_recompiler/ir/srt_gvn_table.h"
 #include "shader_recompiler/ir/value.h"
+#include "video_core/gfx_issue_tracker.h"
 
 #ifdef ARCH_X86_64
 
@@ -562,6 +563,10 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
     default:
         LOG_ERROR(Render_Recompiler, "Unexpected instruction for offset computation, {}",
                   magic_enum::enum_name(inst->GetOpcode()));
+        GFX_ISSUE_KEYED(Error, Shader, magic_enum::enum_name(inst->GetOpcode()),
+                        "The SRT walker cannot compute an offset through IR instruction {}, so "
+                        "resources reached through it are fetched from the wrong place.",
+                        magic_enum::enum_name(inst->GetOpcode()));
         return false;
     }
 }
@@ -595,6 +600,9 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
 
     if (!PushPtr(c, pass_info, off_dw)) {
         LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
+        GFX_ISSUE(Error, Shader,
+                  "The SRT walker failed to compute a pointer offset, so a whole level of the "
+                  "user data tree is not flattened and its resources read wrong data.");
         return;
     }
     PassInfo::PtrUserList* use_list = pass_info.GetUsesAsPointer(subtree);
@@ -611,6 +619,9 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
         } else {
             if (!ComputeOffset(c, r10d, pass_info, src_off_dw)) {
                 LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
+                GFX_ISSUE(Error, Shader,
+                          "The SRT walker failed to compute a source offset, so one value of the "
+                          "user data tree is skipped and its resource reads wrong data.");
                 continue;
             }
             c.shl(r10d, 2);

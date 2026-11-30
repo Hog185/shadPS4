@@ -15,6 +15,7 @@
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
+#include "video_core/gfx_issue_tracker.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
@@ -380,8 +381,13 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 PipelineCache::~PipelineCache() = default;
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
+    GFX_SCOPE();
+    GfxDebug::BeginDraw();
     draw_indirect_params = params;
     if (!RefreshGraphicsKey()) {
+        GFX_ISSUE(Error, DrawDropped,
+                  "Draw dropped: no graphics pipeline could be built for stage mask {:#x}",
+                  static_cast<u32>(liverpool->regs.stage_enable.raw));
         return nullptr;
     }
     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
@@ -410,7 +416,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
+    GFX_SCOPE();
+    GfxDebug::BeginDraw(true);
     if (!RefreshComputeKey()) {
+        GFX_ISSUE(Error, DrawDropped, "Dispatch dropped: no compute pipeline could be built");
         return nullptr;
     }
     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
@@ -532,6 +541,12 @@ bool PipelineCache::RefreshGraphicsKey() {
         const bool depth_mismatch = db_enabled && color_samples != key.depth_samples;
         if (!all_color_samples_same && !instance.IsMixedAnySamplesSupported() ||
             all_color_samples_same && depth_mismatch && !instance.IsMixedDepthSamplesSupported()) {
+            GFX_ISSUE(Warning, IncorrectDraw,
+                      "The render targets use sample counts this GPU cannot combine (last color "
+                      "target {}, depth target {}), so every target is forced to {} sample(s). "
+                      "Multisampled edges and resolves come out wrong.",
+                      static_cast<u32>(color_samples), static_cast<u32>(key.depth_samples),
+                      static_cast<u32>(key.depth_samples));
             key.color_samples.fill(key.depth_samples);
             key.num_samples = key.depth_samples;
         }
@@ -565,7 +580,19 @@ bool PipelineCache::RefreshGraphicsStages() {
         const auto params = AmdGpu::GetParams(*pgm);
         std::tie(infos[stage_out_idx], modules[stage_out_idx], key.stage_hashes[stage_out_idx]) =
             GetProgram(stage_in, stage_out, params, binding);
+        GfxDebug::NoteStage(stage_out_idx, key.stage_hashes[stage_out_idx]);
         return true;
+    };
+
+    const auto require_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
+        if (bind_stage(stage_in, stage_out)) {
+            return true;
+        }
+        GFX_ISSUE(Error, DrawDropped,
+                  "Draw dropped: required {} stage is disabled or has no shader bound "
+                  "(stage mask {:#x})",
+                  stage_in, static_cast<u32>(regs.stage_enable.raw));
+        return false;
     };
 
     infos.fill(nullptr);
@@ -587,29 +614,35 @@ bool PipelineCache::RefreshGraphicsStages() {
             LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
             return false;
         }
-        if (!bind_stage(HwStage::Export, SwStage::Vertex)) {
+        if (!require_stage(HwStage::Export, SwStage::Vertex)) {
             return false;
         }
-        if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
+        if (!require_stage(HwStage::Geometry, SwStage::Geometry)) {
             return false;
         }
         break;
     case AmdGpu::ShaderStageEnable::VgtStages::LsHs:
         if (!instance.IsTessellationSupported()) {
+            GFX_ISSUE(Error, DrawDropped,
+                      "Draw dropped: tessellation (LS/HS) pipelines need tessellation shader "
+                      "support, which this GPU or driver lacks");
             return false;
         }
-        if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
+        if (!require_stage(HwStage::Hull, SwStage::TessellationControl)) {
             return false;
         }
-        if (!bind_stage(HwStage::Vertex, SwStage::TessellationEval)) {
+        if (!require_stage(HwStage::Vertex, SwStage::TessellationEval)) {
             return false;
         }
-        if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
+        if (!require_stage(HwStage::Local, SwStage::Vertex)) {
             return false;
         }
         break;
     case AmdGpu::ShaderStageEnable::VgtStages::LsHsEsGs:
         if (!instance.IsTessellationSupported()) {
+            GFX_ISSUE(Error, DrawDropped,
+                      "Draw dropped: tessellation (LS/HS) pipelines need tessellation shader "
+                      "support, which this GPU or driver lacks");
             return false;
         }
         if (!instance.IsGeometryStageSupported()) {
@@ -620,16 +653,16 @@ bool PipelineCache::RefreshGraphicsStages() {
             LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
             return false;
         }
-        if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
+        if (!require_stage(HwStage::Hull, SwStage::TessellationControl)) {
             return false;
         }
-        if (!bind_stage(HwStage::Export, SwStage::TessellationEval)) {
+        if (!require_stage(HwStage::Export, SwStage::TessellationEval)) {
             return false;
         }
-        if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
+        if (!require_stage(HwStage::Local, SwStage::Vertex)) {
             return false;
         }
-        if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
+        if (!require_stage(HwStage::Geometry, SwStage::Geometry)) {
             return false;
         }
         break;
@@ -665,12 +698,15 @@ bool PipelineCache::RefreshComputeKey() {
     const auto cs_params = AmdGpu::GetParams(cs_pgm);
     std::tie(infos[0], modules[0], compute_key.value) =
         GetProgram(HwStage::Compute, SwStage::Compute, cs_params, binding);
+    GfxDebug::NoteStage(static_cast<u32>(SwStage::Compute), compute_key.value);
     return true;
 }
 
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
                                               Shader::Backend::Bindings& binding) {
+    GFX_SCOPE();
+    const GfxDebug::ScopedShaderCompile compiling_shader{HashCombine(info.pgm_hash, perm_idx)};
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");

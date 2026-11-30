@@ -12,6 +12,8 @@ namespace Core::Devtools {
 struct TOptions {
     std::string disassembler_cli_isa{"clrxdisasm --raw {src}"};
     std::string disassembler_cli_spv{"spirv-cross -V {src}"};
+    std::string source_editor_cli{"code -g \"{file}:{line}\""};
+    std::string source_root{};
     bool frame_dump_render_on_collapse{false};
 };
 

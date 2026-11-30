@@ -1,0 +1,3414 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0c220bd..b61f643 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -788,6 +788,10 @@ set(DEV_TOOLS src/core/devtools/layer.cpp
+               src/core/devtools/widget/frame_dump.h
+               src/core/devtools/widget/frame_graph.cpp
+               src/core/devtools/widget/frame_graph.h
++              src/core/devtools/widget/gfx_issues.cpp
++              src/core/devtools/widget/gfx_issues.h
++              src/core/devtools/widget/source_view.cpp
++              src/core/devtools/widget/source_view.h
+               src/core/devtools/widget/gpu_memory.cpp
+               src/core/devtools/widget/gpu_memory.h
+               src/core/devtools/widget/imgui_memory_editor.h
+@@ -1255,6 +1259,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+                src/video_core/texture_cache/types.h
+                src/video_core/cache_storage.cpp
+                src/video_core/cache_storage.h
++               src/video_core/gfx_issue_tracker.cpp
++               src/video_core/gfx_issue_tracker.h
+                src/video_core/page_manager.cpp
+                src/video_core/page_manager.h
+                src/video_core/renderdoc.cpp
+diff --git a/src/common/logging/log.cpp b/src/common/logging/log.cpp
+index d527614..85cf73d 100644
+--- a/src/common/logging/log.cpp
++++ b/src/common/logging/log.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <atomic>
+ #include <cstdlib>
+ #include <iostream>
+ #include <string>
+@@ -42,6 +43,12 @@ static std::array<std::unique_ptr<spdlog::logger>, NUM_LOG_CLASSES> ALL_LOGGERS{
+ 
+ std::array<Level, NUM_LOG_CLASSES> g_class_levels{};
+ 
++static std::atomic<MessageObserver> g_message_observer{nullptr};
++
++void SetMessageObserver(MessageObserver observer) {
++    g_message_observer.store(observer, std::memory_order_release);
++}
++
+ static spdlog::level ToSpdlog(Level l) {
+     return static_cast<spdlog::level>(l);
+ }
+@@ -65,6 +72,9 @@ void VLog(Class log_class, Level level, const char* file, int line, const char*
+     fmt::memory_buffer msg;
+     fmt::vformat_to(fmt::appender(msg), format, args);
+     const std::string_view fn = std::string_view(func) == "operator()" ? "lambda" : func;
++    if (const auto observer = g_message_observer.load(std::memory_order_acquire)) {
++        observer(log_class, level, file, line, fn, std::string_view(msg.data(), msg.size()));
++    }
+     logger->log(ToSpdlog(level), "[{}] <{}> ({}) {}:{} {}: {}", NameOf(log_class),
+                 NameOf(ToSpdlog(level)), Common::GetCurrentThreadName(),
+                 spdlog::source_loc::basename(file), line, fn,
+diff --git a/src/common/logging/log.h b/src/common/logging/log.h
+index d47fc77..bbc9700 100644
+--- a/src/common/logging/log.h
++++ b/src/common/logging/log.h
+@@ -31,6 +31,10 @@ void UpdateSinks();
+ void UpdateLogLevels(std::string_view log_filter);
+ void UpdateLogFlushLevel(std::string_view log_flush_level);
+ 
++using MessageObserver = void (*)(Class log_class, Level level, std::string_view file, int line,
++                                 std::string_view func, std::string_view message);
++void SetMessageObserver(MessageObserver observer);
++
+ [[nodiscard]] inline bool ShouldLog(Class log_class, Level level) {
+     return level >= g_class_levels[static_cast<std::size_t>(log_class)];
+ }
+diff --git a/src/core/devtools/help.txt b/src/core/devtools/help.txt
+index 9670c5c..3fb1b5a 100644
+--- a/src/core/devtools/help.txt
++++ b/src/core/devtools/help.txt
+@@ -4,5 +4,6 @@ R"(
+ * If you hold shift, you can move the window without docking it.
+ * You don't need to close every window you open. When a parent window is closed, all its children will be closed too.
+ * If you want to inspect or compare more than 1 frame dump without undocking, there's a option to keep showing opened popups even when in hide/minimize the frame dump window.
++* Ctrl+F1 toggles the graphics health badge below the FPS counter. It turns orange or red when a draw runs with wrong or approximated state, or is dropped. Click it (or press Ctrl+Shift+F1) to open the issue list. Selecting an issue shows the emulator code at fault, highlighted, with the call chain and the shaders involved. The Flagged draws tab lists the individual draws that were affected. Double-click a row to open that line in your editor (set the command in Options).
+ * To use the disassembly viewer, you need to set up a cli to use a external disassembler and use "{src}" as a placeholder for the source code file, e.g. dis.exe --some-opt "{src}"
+ )"
+\ No newline at end of file
+diff --git a/src/core/devtools/layer.cpp b/src/core/devtools/layer.cpp
+index b589c6b..eb74524 100644
+--- a/src/core/devtools/layer.cpp
++++ b/src/core/devtools/layer.cpp
+@@ -18,6 +18,7 @@
+ #include "video_core/renderer_vulkan/vk_presenter.h"
+ #include "widget/frame_dump.h"
+ #include "widget/frame_graph.h"
++#include "widget/gfx_issues.h"
+ #include "widget/gpu_memory.h"
+ #include "widget/memory_map.h"
+ #include "widget/module_list.h"
+@@ -51,6 +52,7 @@ static Widget::MemoryMapViewer memory_map;
+ static Widget::ShaderList shader_list;
+ static Widget::ModuleList module_list;
+ static Widget::GpuMemoryViewer gpu_memory;
++static Widget::GfxIssueViewer gfx_issues;
+ 
+ // clang-format off
+ static std::string help_text =
+@@ -82,6 +84,8 @@ void L::DrawMenuBar() {
+             MenuItem("Show frame info", nullptr, &frame_graph.is_open);
+             MenuItem("Show loaded shaders", nullptr, &shader_list.open);
+             MenuItem("Show GPU memory usage", nullptr, &gpu_memory.open);
++            MenuItem("Show graphics issues", "Ctrl+Shift+F1", &gfx_issues.open);
++            MenuItem("Show graphics health badge", "Ctrl+F1", &gfx_issues.show_badge);
+             if (BeginMenu("Dump frames")) {
+                 SliderInt("Count", &dump_frame_count, 1, 5);
+                 if (MenuItem("Dump", "Ctrl+Alt+F9", nullptr, !DebugState.DumpingCurrentFrame())) {
+@@ -210,6 +214,8 @@ void L::DrawAdvanced() {
+                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+         static char disassembler_cli_isa[512];
+         static char disassembler_cli_spv[512];
++        static char source_editor_cli[512];
++        static char source_root[512];
+         static bool frame_dump_render_on_collapse;
+ 
+         if (just_opened_options) {
+@@ -220,6 +226,10 @@ void L::DrawAdvanced() {
+             s = Options.disassembler_cli_spv.copy(disassembler_cli_spv,
+                                                   sizeof(disassembler_cli_spv) - 1);
+             disassembler_cli_spv[s] = '\0';
++            s = Options.source_editor_cli.copy(source_editor_cli, sizeof(source_editor_cli) - 1);
++            source_editor_cli[s] = '\0';
++            s = Options.source_root.copy(source_root, sizeof(source_root) - 1);
++            source_root[s] = '\0';
+             frame_dump_render_on_collapse = Options.frame_dump_render_on_collapse;
+         }
+ 
+@@ -232,6 +242,17 @@ void L::DrawAdvanced() {
+         if (IsItemHovered()) {
+             SetTooltip(R"(Command to disassemble shaders. Example: spirv-cross -V "{src}")");
+         }
++        InputText("Source editor command: ", source_editor_cli, sizeof(source_editor_cli));
++        if (IsItemHovered()) {
++            SetTooltip(R"(Command used by the graphics issues list to open a source line.
++Placeholders: {file} and {line}. Example: code -g "{file}:{line}")");
++        }
++        InputText("Source root: ", source_root, sizeof(source_root));
++        if (IsItemHovered()) {
++            SetTooltip("Needed when the source files are not at the path the emulator was built\n"
++                       "from, so the graphics issue list can show the code. Set it to the folder\n"
++                       "that contains the 'src' directory.");
++        }
+         Checkbox("Show frame dump popups even when collapsed", &frame_dump_render_on_collapse);
+         if (IsItemHovered()) {
+             SetTooltip("When a frame dump is collapsed, it will keep\n"
+@@ -241,6 +262,8 @@ void L::DrawAdvanced() {
+         if (Button("Save")) {
+             Options.disassembler_cli_isa = disassembler_cli_isa;
+             Options.disassembler_cli_spv = disassembler_cli_spv;
++            Options.source_editor_cli = source_editor_cli;
++            Options.source_root = source_root;
+             Options.frame_dump_render_on_collapse = frame_dump_render_on_collapse;
+             SaveIniSettingsToDisk(io.IniFilename);
+             CloseCurrentPopup();
+@@ -326,6 +349,30 @@ static void LoadSettings(const char* line) {
+         dump_frame_count = i;
+         return;
+     }
++    if (sscanf(line, "show_gfx_badge=%d", &i) == 1) {
++        gfx_issues.show_badge = i != 0;
++        return;
++    }
++    if (sscanf(line, "show_gfx_issues=%d", &i) == 1) {
++        gfx_issues.open = i != 0;
++        return;
++    }
++    if (sscanf(line, "gfx_pause_on_new_error=%d", &i) == 1) {
++        gfx_issues.pause_on_new_error = i != 0;
++        return;
++    }
++    if (sscanf(line, "gfx_live_only=%d", &i) == 1) {
++        gfx_issues.live_only = i != 0;
++        return;
++    }
++    if (sscanf(line, "gfx_show_notices=%d", &i) == 1) {
++        gfx_issues.show_notices = i != 0;
++        return;
++    }
++    if (sscanf(line, "gfx_capture_logs=%d", &i) == 1) {
++        gfx_issues.capture_logs = i != 0;
++        return;
++    }
+ }
+ 
+ void L::SetupSettings() {
+@@ -369,6 +416,12 @@ void L::SetupSettings() {
+         buf->appendf("show_module_list=%d\n", module_list.open);
+         buf->appendf("show_gpu_memory=%d\n", gpu_memory.open);
+         buf->appendf("dump_frame_count=%d\n", dump_frame_count);
++        buf->appendf("show_gfx_badge=%d\n", gfx_issues.show_badge);
++        buf->appendf("show_gfx_issues=%d\n", gfx_issues.open);
++        buf->appendf("gfx_pause_on_new_error=%d\n", gfx_issues.pause_on_new_error);
++        buf->appendf("gfx_live_only=%d\n", gfx_issues.live_only);
++        buf->appendf("gfx_show_notices=%d\n", gfx_issues.show_notices);
++        buf->appendf("gfx_capture_logs=%d\n", gfx_issues.capture_logs);
+         buf->append("\n");
+         buf->appendf("[%s][CmdList]\n", handler->TypeName);
+         Widget::CmdListViewer::SerializeConfig(buf);
+@@ -387,7 +440,7 @@ void L::SetupSettings() {
+ }
+ 
+ bool L::ShouldKeepDrawing() {
+-    return DebugState.IsShowingDebugMenuBar();
++    return DebugState.IsShowingDebugMenuBar() || gfx_issues.open;
+ }
+ 
+ void L::Draw() {
+@@ -414,6 +467,15 @@ void L::Draw() {
+         }
+     }
+ 
++    if (IsKeyPressed(ImGuiKey_F1, false) && io.KeyCtrl) {
++        if (io.KeyShift) {
++            gfx_issues.open ^= true;
++        } else {
++            gfx_issues.show_badge ^= true;
++        }
++    }
++    gfx_issues.Update();
++
+     if (DebugState.IsGuestThreadsPaused()) {
+         ImVec2 pos = ImVec2(10, 10);
+         ImU32 color = IM_COL32(255, 255, 255, 255);
+@@ -454,6 +516,10 @@ void L::Draw() {
+         End();
+     }
+ 
++    if (gfx_issues.show_badge) {
++        gfx_issues.DrawBadge();
++    }
++
+     if (DebugState.IsShowingDebugMenuBar()) {
+         PushFont(io.Fonts->Fonts[IMGUI_FONT_MONO]);
+         PushID("DevtoolsLayer");
+@@ -462,6 +528,12 @@ void L::Draw() {
+         PopFont();
+     }
+ 
++    if (gfx_issues.open) {
++        PushFont(io.Fonts->Fonts[IMGUI_FONT_MONO]);
++        gfx_issues.Draw();
++        PopFont();
++    }
++
+     if (show_quit_window) {
+         ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+         ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+diff --git a/src/core/devtools/options.cpp b/src/core/devtools/options.cpp
+index b4915f2..d37a11b 100644
+--- a/src/core/devtools/options.cpp
++++ b/src/core/devtools/options.cpp
+@@ -4,6 +4,7 @@
+ #include "options.h"
+ 
+ #include <memory>
++#include <string_view>
+ #include <imgui.h>
+ 
+ #include "video_core/renderer_vulkan/vk_presenter.h"
+@@ -26,6 +27,14 @@ void LoadOptionsConfig(const char* line) {
+         Options.disassembler_cli_spv = str;
+         return;
+     }
++    if (const std::string_view entry{line}; entry.starts_with("source_editor_cli=")) {
++        Options.source_editor_cli = entry.substr(entry.find('=') + 1);
++        return;
++    }
++    if (const std::string_view entry{line}; entry.starts_with("source_root=")) {
++        Options.source_root = entry.substr(entry.find('=') + 1);
++        return;
++    }
+     if (sscanf(line, "frame_dump_render_on_collapse=%d", &i) == 1) {
+         Options.frame_dump_render_on_collapse = i != 0;
+         return;
+@@ -35,6 +44,8 @@ void LoadOptionsConfig(const char* line) {
+ void SerializeOptionsConfig(ImGuiTextBuffer* buf) {
+     buf->appendf("disassembler_cli_isa=%s\n", Options.disassembler_cli_isa.c_str());
+     buf->appendf("disassembler_cli_spv=%s\n", Options.disassembler_cli_spv.c_str());
++    buf->appendf("source_editor_cli=%s\n", Options.source_editor_cli.c_str());
++    buf->appendf("source_root=%s\n", Options.source_root.c_str());
+     buf->appendf("frame_dump_render_on_collapse=%d\n", Options.frame_dump_render_on_collapse);
+ }
+ 
+diff --git a/src/core/devtools/options.h b/src/core/devtools/options.h
+index a859a2e..2a5d070 100644
+--- a/src/core/devtools/options.h
++++ b/src/core/devtools/options.h
+@@ -12,6 +12,8 @@ namespace Core::Devtools {
+ struct TOptions {
+     std::string disassembler_cli_isa{"clrxdisasm --raw {src}"};
+     std::string disassembler_cli_spv{"spirv-cross -V {src}"};
++    std::string source_editor_cli{"code -g \"{file}:{line}\""};
++    std::string source_root{};
+     bool frame_dump_render_on_collapse{false};
+ };
+ 
+diff --git a/src/core/devtools/widget/gfx_issues.cpp b/src/core/devtools/widget/gfx_issues.cpp
+new file mode 100644
+index 0000000..aa3fc48
+--- /dev/null
++++ b/src/core/devtools/widget/gfx_issues.cpp
+@@ -0,0 +1,1199 @@
++//  SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++//  SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "gfx_issues.h"
++
++#include <algorithm>
++#include <array>
++#include <cctype>
++#include <cstdio>
++#include <filesystem>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <fmt/format.h>
++#include <imgui.h>
++#include <imgui_internal.h>
++
++#include "common.h"
++#include "common/logging/log.h"
++#include "common/scm_rev.h"
++#include "core/debug_state.h"
++#include "core/devtools/options.h"
++
++using namespace ImGui;
++
++namespace Core::Devtools::Widget {
++
++namespace {
++
++using GfxDebug::Category;
++using GfxDebug::FlaggedDraw;
++using GfxDebug::Issue;
++using GfxDebug::Severity;
++using GfxDebug::Source;
++using GfxDebug::Summary;
++
++static_assert(GfxDebug::StageSlots == Shader::MaxStageTypes);
++static_assert(static_cast<u32>(Shader::SwStage::Fragment) == 0 &&
++              static_cast<u32>(Shader::SwStage::TessellationControl) == 1 &&
++              static_cast<u32>(Shader::SwStage::TessellationEval) == 2 &&
++              static_cast<u32>(Shader::SwStage::Vertex) == 3 &&
++              static_cast<u32>(Shader::SwStage::Geometry) == 4 &&
++              static_cast<u32>(Shader::SwStage::Compute) == 5);
++
++const ImVec4 ErrorColor{1.0f, 0.35f, 0.35f, 1.0f};
++const ImVec4 WarningColor{1.0f, 0.65f, 0.2f, 1.0f};
++const ImVec4 NoticeColor{0.65f, 0.65f, 0.65f, 1.0f};
++const ImVec4 HealthyColor{0.35f, 0.85f, 0.45f, 1.0f};
++const ImVec4 CommentColor{0.45f, 0.62f, 0.45f, 1.0f};
++
++std::mutex editor_error_mutex;
++std::string editor_error;
++
++ImVec4 SeverityColor(Severity severity) {
++    switch (severity) {
++    case Severity::Error:
++        return ErrorColor;
++    case Severity::Warning:
++        return WarningColor;
++    default:
++        return NoticeColor;
++    }
++}
++
++const char* SeverityLabel(Severity severity) {
++    switch (severity) {
++    case Severity::Error:
++        return "ERROR";
++    case Severity::Warning:
++        return "WARN";
++    default:
++        return "NOTE";
++    }
++}
++
++const char* CategoryLabel(Category category) {
++    switch (category) {
++    case Category::DrawDropped:
++        return "Draw dropped";
++    case Category::IncorrectDraw:
++        return "Incorrect draw";
++    case Category::Shader:
++        return "Shader";
++    case Category::Pipeline:
++        return "Pipeline";
++    case Category::Texture:
++        return "Texture";
++    case Category::RenderTarget:
++        return "Render target";
++    case Category::Buffer:
++        return "Buffer";
++    case Category::Validation:
++        return "Vulkan validation";
++    case Category::Renderer:
++        return "Renderer";
++    case Category::Gnm:
++        return "GNM driver";
++    case Category::Present:
++        return "Present";
++    default:
++        return "Other";
++    }
++}
++
++const char* CategoryHint(Category category) {
++    switch (category) {
++    case Category::DrawDropped:
++        return "A draw call was skipped, so geometry is missing from the frame. The message says "
++               "why; the shader hashes identify what was being drawn.";
++    case Category::IncorrectDraw:
++        return "The draw was submitted, but the highlighted code ignores or approximates part of "
++               "the guest state, so the result will differ from the console. Fixing it means "
++               "implementing the behavior at that code.";
++    case Category::Shader:
++        return "The shader recompiler hit something it cannot translate yet and carried on with "
++               "a substitute. Every draw using this shader is affected: expect wrong colors, "
++               "missing effects or corrupted geometry.";
++    case Category::Pipeline:
++        return "A pipeline could not be built or uses approximated state. Expect missing draws or "
++               "wrong blending, depth or culling.";
++    case Category::Texture:
++        return "A texture was bound with a null, invalid or unsupported description. Expect "
++               "black, white or garbled surfaces.";
++    case Category::RenderTarget:
++        return "A color or depth target is unsupported or mismatched. Expect missing, stretched "
++               "or flickering output.";
++    case Category::Buffer:
++        return "A vertex, index or uniform buffer was missing or unusable. Expect missing or "
++               "exploded geometry.";
++    case Category::Validation:
++        return "The Vulkan validation layer flagged invalid API usage. The location is the "
++               "emulator function that was running when the layer complained.";
++    case Category::Renderer:
++        return "The renderer reported a problem or approximated guest behavior at this line.";
++    case Category::Gnm:
++        return "The GNM driver HLE reported unsupported or stubbed functionality.";
++    case Category::Present:
++        return "Something went wrong while flipping or presenting a frame. Expect black frames, "
++               "stutter or skipped frames.";
++    default:
++        return "";
++    }
++}
++
++const char* StageName(u32 slot) {
++    static constexpr std::array<const char*, GfxDebug::StageSlots> names{"PS", "HS", "DS",
++                                                                         "VS", "GS", "CS"};
++    return slot < names.size() ? names[slot] : "??";
++}
++
++std::string FunctionName(const std::string& func) {
++    const auto paren = func.find('(');
++    if (paren == std::string::npos) {
++        return func + "()";
++    }
++    std::string name = func.substr(0, paren);
++    if (const auto space = name.rfind(' '); space != std::string::npos) {
++        name = name.substr(space + 1);
++    }
++    return name + "()";
++}
++
++std::string Location(const Issue& issue) {
++    return fmt::format("{}:{}", RelativeSourcePath(issue.file), issue.line);
++}
++
++std::string ShortLocation(const Issue& issue) {
++    const std::string path = RelativeSourcePath(issue.file);
++    const auto slash = path.rfind('/');
++    return fmt::format("{}:{}", slash == std::string::npos ? path : path.substr(slash + 1),
++                       issue.line);
++}
++
++std::string FormatCount(u64 count) {
++    if (count < 1000) {
++        return std::to_string(count);
++    }
++    if (count < 1000000) {
++        return fmt::format("{:.1f}k", static_cast<double>(count) / 1000.0);
++    }
++    return fmt::format("{:.1f}M", static_cast<double>(count) / 1000000.0);
++}
++
++u32 FramesAgo(u32 frame, u32 last_frame) {
++    return frame - std::min(frame, last_frame);
++}
++
++std::string_view FirstLine(const std::string& text) {
++    const auto end = text.find('\n');
++    return std::string_view{text}.substr(0, end);
++}
++
++bool ContainsNoCase(std::string_view haystack, std::string_view needle) {
++    const auto it = std::ranges::search(haystack, needle, [](char a, char b) {
++        return std::tolower(static_cast<unsigned char>(a)) ==
++               std::tolower(static_cast<unsigned char>(b));
++    });
++    return !it.empty();
++}
++
++bool MatchesSearch(const Issue& issue, std::string_view needle) {
++    return ContainsNoCase(issue.message, needle) || ContainsNoCase(issue.file, needle) ||
++           ContainsNoCase(issue.func, needle) ||
++           ContainsNoCase(CategoryLabel(issue.category), needle);
++}
++
++bool HasStageHashes(const std::array<u64, GfxDebug::StageSlots>& hashes) {
++    return std::ranges::any_of(hashes, [](u64 hash) { return hash != 0; });
++}
++
++std::string StageSummary(const std::array<u64, GfxDebug::StageSlots>& hashes) {
++    std::string text;
++    for (u32 slot = 0; slot < GfxDebug::StageSlots; ++slot) {
++        if (hashes[slot] == 0) {
++            continue;
++        }
++        if (!text.empty()) {
++            text += ", ";
++        }
++        text += fmt::format("{} {:#018x}", StageName(slot), hashes[slot]);
++    }
++    return text;
++}
++
++std::string ShortStages(const std::array<u64, GfxDebug::StageSlots>& hashes) {
++    std::string text;
++    for (u32 slot = 0; slot < GfxDebug::StageSlots; ++slot) {
++        if (hashes[slot] != 0) {
++            text += fmt::format("{}{} ..{:08x}", text.empty() ? "" : "  ", StageName(slot),
++                                hashes[slot] & 0xffffffffu);
++        }
++    }
++    return text.empty() ? "-" : text;
++}
++
++std::string Quote(const std::string& text) {
++    std::string quoted = "> ";
++    for (const char c : text) {
++        quoted += c;
++        if (c == '\n') {
++            quoted += "> ";
++        }
++    }
++    return quoted;
++}
++
++std::string ExpandTabs(const std::string& text) {
++    std::string out;
++    out.reserve(text.size());
++    for (const char c : text) {
++        if (c == '\t') {
++            out += "    ";
++        } else {
++            out += c;
++        }
++    }
++    return out;
++}
++
++std::string SnippetText(const SourceFile& source, const CodeSpan& span, int context) {
++    std::string text;
++    const int total = static_cast<int>(source.lines.size());
++    const int from = std::max(1, span.first - context);
++    const int to = std::min(total, span.last + context);
++    for (int n = from; n <= to; ++n) {
++        const bool hot = n >= span.first && n <= span.last;
++        text += fmt::format("{}{:>5} | {}\n", hot ? ">" : " ", n, source.lines[n - 1]);
++    }
++    return text;
++}
++
++void ReplaceAll(std::string& text, std::string_view from, const std::string& to) {
++    for (size_t pos = text.find(from); pos != std::string::npos;
++         pos = text.find(from, pos + to.size())) {
++        text.replace(pos, from.size(), to);
++    }
++}
++
++std::string LaunchEditor(const std::string& path, int line, const std::string& display) {
++    if (Options.source_editor_cli.empty()) {
++        SetClipboardText(display.c_str());
++        return "No source editor command is set (GPU Tools > Options). Location copied instead.";
++    }
++    std::string cli = Options.source_editor_cli;
++    ReplaceAll(cli, "{file}", path);
++    ReplaceAll(cli, "{line}", std::to_string(line));
++    cli += " 2>&1";
++    std::thread([cli = std::move(cli)] {
++        std::string output;
++        int status = -1;
++        if (FILE* pipe = popen(cli.c_str(), "r")) {
++            std::array<char, 256> buffer;
++            while (fgets(buffer.data(), buffer.size(), pipe)) {
++                output += buffer.data();
++            }
++            status = pclose(pipe);
++        }
++        if (status != 0) {
++            std::scoped_lock lock{editor_error_mutex};
++            editor_error = "Source editor command failed: " + std::string{FirstLine(output)};
++        }
++    }).detach();
++    return fmt::format("Opening {} in the editor...", display);
++}
++
++std::string TakePendingEditorError() {
++    std::string message;
++    std::scoped_lock lock{editor_error_mutex};
++    message.swap(editor_error);
++    return message;
++}
++
++std::string LogCoverageWarning() {
++    using Class = Common::Log::Class;
++    static constexpr std::array classes{Class::Render, Class::Render_Vulkan,
++                                        Class::Render_Recompiler, Class::Lib_GnmDriver,
++                                        Class::Lib_VideoOut};
++    std::string names;
++    for (const Class log_class : classes) {
++        if (Common::Log::g_class_levels[static_cast<size_t>(log_class)] >
++            Common::Log::Level::Warning) {
++            if (!names.empty()) {
++                names += ", ";
++            }
++            names += Common::Log::NameOf(log_class);
++        }
++    }
++    return names;
++}
++
++void CopyButton(const char* id, const std::string& text) {
++    PushID(id);
++    if (SmallButton("Copy")) {
++        SetClipboardText(text.c_str());
++    }
++    PopID();
++}
++
++} // Anonymous namespace
++
++void GfxIssueViewer::Update() {
++    GfxDebug::SetCaptureLogs(capture_logs);
++    if (!pause_on_new_error) {
++        armed = false;
++        return;
++    }
++    const Summary summary = GfxDebug::GetSummary();
++    if (!armed) {
++        armed = true;
++        seen_error_serial = summary.error_serial;
++        return;
++    }
++    if (summary.error_serial == seen_error_serial) {
++        return;
++    }
++    seen_error_serial = summary.error_serial;
++
++    Refresh(true);
++    const Issue* newest = nullptr;
++    for (const Issue& issue : issues) {
++        if (issue.severity == Severity::Error && !issue.muted &&
++            (!newest || issue.first_frame >= newest->first_frame)) {
++            newest = &issue;
++        }
++    }
++    if (newest) {
++        Select(newest->id);
++        SetStatus(fmt::format("Emulation paused: new graphics error at {}", Location(*newest)));
++    }
++    open = true;
++    if (!DebugState.IsGuestThreadsPaused()) {
++        DebugState.PauseGuestThreads();
++    }
++}
++
++void GfxIssueViewer::Select(u64 issue_id) {
++    selected_id = issue_id;
++    selected_draw = 0;
++}
++
++void GfxIssueViewer::SetStatus(std::string text) {
++    status = std::move(text);
++    status_until = GetTime() + 8.0;
++}
++
++void GfxIssueViewer::OpenInEditor(const std::string& file, int line) {
++    const SourceFile& source = source_cache.Get(file, Options.source_root, GetTime());
++    const std::string path = source.found ? source.resolved_path : file;
++    SetStatus(LaunchEditor(path, line, fmt::format("{}:{}", RelativeSourcePath(file), line)));
++}
++
++void GfxIssueViewer::Refresh(bool force) {
++    const double now = GetTime();
++    if (!force && now - last_refresh < 0.1) {
++        return;
++    }
++    last_refresh = now;
++    issues = GfxDebug::Snapshot();
++    draws = GfxDebug::SnapshotDraws();
++    issue_index.clear();
++    for (size_t i = 0; i < issues.size(); ++i) {
++        issue_index.emplace(issues[i].id, i);
++    }
++}
++
++const Issue* GfxIssueViewer::FindIssue(u64 id) const {
++    const auto it = issue_index.find(id);
++    return it == issue_index.end() ? nullptr : &issues[it->second];
++}
++
++std::string GfxIssueViewer::Markdown(const Issue& issue, int context_lines) {
++    std::string out = fmt::format("**{}** `{}` in `{}`\n", SeverityLabel(issue.severity),
++                                  Location(issue), FunctionName(issue.func));
++    out += Quote(issue.message.empty() ? "(no message recorded)" : issue.message);
++    out += fmt::format("\n\n- Category: {}\n", CategoryLabel(issue.category));
++    if (issue.affected_draws != 0) {
++        out += fmt::format("- Draws affected: {}\n", issue.affected_draws);
++    }
++    out +=
++        fmt::format("- Seen {} time(s) in {} frame(s), frames {} to {}, thread `{}`\n", issue.count,
++                    issue.frames_seen, issue.first_frame, issue.last_frame, issue.thread);
++    if (HasStageHashes(issue.stage_hashes)) {
++        out += fmt::format("- Shaders: {} (draw #{} of the frame)\n",
++                           StageSummary(issue.stage_hashes), issue.draw_index);
++    }
++    if (issue.scope_count != 0) {
++        out += "- Reached via:\n";
++        for (u32 i = 0; i < issue.scope_count; ++i) {
++            const auto& scope = issue.scopes[i];
++            out += fmt::format("  - `{}:{}` in `{}`\n", RelativeSourcePath(scope.file), scope.line,
++                               FunctionName(scope.func));
++        }
++    }
++    const SourceFile& source = source_cache.Get(issue.file, Options.source_root, GetTime());
++    if (source.found) {
++        const CodeSpan span = LocateCode(source, issue.line, issue.signature);
++        out += fmt::format("\n```cpp\n// {}\n{}```\n", RelativeSourcePath(issue.file),
++                           SnippetText(source, span, context_lines));
++    }
++    return out;
++}
++
++std::string GfxIssueViewer::Report(const Summary& summary) {
++    std::string report =
++        fmt::format("### shadPS4 graphics issue report\n"
++                    "Build: {} ({} @ {})\n"
++                    "Frame: {} | errors: {} | warnings: {} | notices: {} | "
++                    "flagged draws last frame: {} of {}\n\n",
++                    Common::g_version, Common::g_scm_branch, Common::g_scm_rev, summary.frame,
++                    summary.errors, summary.warnings, summary.notices,
++                    summary.flagged_draws_last_frame, summary.draws_last_frame);
++    if (visible.empty()) {
++        report += "No issues recorded.\n";
++    }
++    for (const size_t index : visible) {
++        report += Markdown(issues[index], 3);
++        report += "\n";
++    }
++    return report;
++}
++
++void GfxIssueViewer::DrawBadge() {
++    const Summary summary = GfxDebug::GetSummary();
++
++    ImVec4 color = HealthyColor;
++    std::string label = "GFX OK";
++    if (summary.live_errors != 0) {
++        color = ErrorColor;
++        label =
++            fmt::format("GFX {} error{}", summary.live_errors, summary.live_errors == 1 ? "" : "s");
++        if (summary.live_warnings != 0) {
++            label += fmt::format(", {} warn", summary.live_warnings);
++        }
++    } else if (summary.live_warnings != 0) {
++        color = WarningColor;
++        label = fmt::format("GFX {} warning{}", summary.live_warnings,
++                            summary.live_warnings == 1 ? "" : "s");
++    } else if (const u32 past = summary.errors + summary.warnings; past != 0) {
++        label = fmt::format("GFX OK ({} earlier)", past);
++    }
++    if (summary.flagged_draws_last_frame != 0) {
++        label += fmt::format(" | {}/{} draws flagged", summary.flagged_draws_last_frame,
++                             summary.draws_last_frame);
++        if (summary.live_errors == 0) {
++            color = WarningColor;
++        }
++    }
++    if (summary.dropped_draws_last_frame != 0) {
++        label += fmt::format(" ({} dropped)", summary.dropped_draws_last_frame);
++        if (summary.live_errors == 0) {
++            color = WarningColor;
++        }
++    }
++    if (summary.paused) {
++        label += " [capture paused]";
++        color = NoticeColor;
++    }
++
++    const ImGuiIO& io = GetIO();
++    if (badge_pinned) {
++        float top = 0.0f;
++        if (const ImGuiWindow* fps = FindWindowByName("Video Info"); fps && fps->WasActive) {
++            top = fps->Pos.y + fps->Size.y;
++        }
++        SetNextWindowPos({io.DisplaySize.x, top}, ImGuiCond_Always, {1.0f, 0.0f});
++    }
++
++    if (Begin("Graphics Health", nullptr,
++              ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDecoration |
++                  ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDocking |
++                  ImGuiWindowFlags_NoSavedSettings)) {
++        if (GetCurrentContext()->MovingWindow == GetCurrentWindowRead() &&
++            IsMouseDragging(ImGuiMouseButton_Left)) {
++            badge_pinned = false;
++        }
++
++        const float height = GetTextLineHeight();
++        const ImVec2 origin = GetCursorScreenPos();
++        GetWindowDrawList()->AddCircleFilled({origin.x + height * 0.5f, origin.y + height * 0.5f},
++                                             height * 0.32f, ColorConvertFloat4ToU32(color));
++        Dummy({height, height});
++        SameLine();
++        TextColored(color, "%s", label.c_str());
++
++        if (IsWindowHovered()) {
++            const ImVec2 drag = GetMouseDragDelta(ImGuiMouseButton_Left, 0.0f);
++            if (IsMouseReleased(ImGuiMouseButton_Left) &&
++                drag.x * drag.x + drag.y * drag.y < 16.0f) {
++                open = !open;
++            }
++            BeginTooltip();
++            PushTextWrapPos(GetFontSize() * 48.0f);
++            const auto current = GfxDebug::Snapshot();
++            std::vector<const Issue*> live;
++            for (const Issue& issue : current) {
++                if (!issue.muted && issue.severity != Severity::Notice &&
++                    FramesAgo(summary.frame, issue.last_frame) <= GfxDebug::LiveWindowFrames) {
++                    live.push_back(&issue);
++                }
++            }
++            std::ranges::sort(live, [](const Issue* a, const Issue* b) {
++                return a->severity != b->severity ? a->severity > b->severity
++                                                  : a->last_frame > b->last_frame;
++            });
++            if (live.empty()) {
++                TextUnformatted("No graphics problems in the last 2 seconds of frames.");
++            }
++            for (size_t i = 0; i < std::min<size_t>(live.size(), 4); ++i) {
++                TextColored(SeverityColor(live[i]->severity), "%s",
++                            SeverityLabel(live[i]->severity));
++                SameLine();
++                Text("%s", Location(*live[i]).c_str());
++                Indent();
++                TextWrapped("%s", std::string{FirstLine(live[i]->message)}.c_str());
++                Unindent();
++            }
++            if (live.size() > 4) {
++                TextDisabled("... and %zu more", live.size() - 4);
++            }
++            Separator();
++            TextDisabled("Click to open the issue list, right-click for options");
++            PopTextWrapPos();
++            EndTooltip();
++        }
++
++        if (BeginPopupContextWindow()) {
++            if (MenuItem("Open issue list", nullptr, open)) {
++                open = !open;
++            }
++            bool capture_paused = summary.paused;
++            if (MenuItem("Pause capture", nullptr, capture_paused)) {
++                GfxDebug::SetPaused(!capture_paused);
++            }
++            if (MenuItem("Clear issues")) {
++                GfxDebug::Clear();
++                selected_id = 0;
++                selected_draw = 0;
++                Refresh(true);
++            }
++            if (MenuItem("Hide badge", "Ctrl+F1")) {
++                show_badge = false;
++            }
++            EndPopup();
++        }
++    }
++    End();
++}
++
++void GfxIssueViewer::Draw() {
++    SetNextWindowSize({1040.0f, 720.0f}, ImGuiCond_FirstUseEver);
++    if (!Begin("Graphics Issues", &open)) {
++        End();
++        return;
++    }
++    if (std::string error = TakePendingEditorError(); !error.empty()) {
++        SetStatus(std::move(error));
++    }
++    Refresh();
++
++    const Summary summary = GfxDebug::GetSummary();
++    RebuildVisible(summary.frame);
++    DrawToolbar(summary);
++
++    if (BeginTabBar("##gfx_tabs")) {
++        if (BeginTabItem("Issues")) {
++            DrawIssueTable(summary);
++            EndTabItem();
++        }
++        const std::string draws_label =
++            fmt::format("Flagged draws ({})###gfx_draws_tab", draws.size());
++        if (BeginTabItem(draws_label.c_str())) {
++            DrawDrawsTable(summary);
++            EndTabItem();
++        }
++        EndTabBar();
++    }
++
++    if (BeginChild("##gfx_details", {0.0f, 0.0f})) {
++        DrawDetails();
++    }
++    EndChild();
++    End();
++}
++
++void GfxIssueViewer::RebuildVisible(u32 frame) {
++    visible.clear();
++    const std::string_view needle{search};
++    for (size_t i = 0; i < issues.size(); ++i) {
++        const Issue& issue = issues[i];
++        if (issue.muted && !show_muted) {
++            continue;
++        }
++        if ((issue.severity == Severity::Error && !show_errors) ||
++            (issue.severity == Severity::Warning && !show_warnings) ||
++            (issue.severity == Severity::Notice && !show_notices)) {
++            continue;
++        }
++        if (live_only && FramesAgo(frame, issue.last_frame) > GfxDebug::LiveWindowFrames) {
++            continue;
++        }
++        if (!needle.empty() && !MatchesSearch(issue, needle)) {
++            continue;
++        }
++        visible.push_back(i);
++    }
++}
++
++void GfxIssueViewer::DrawToolbar(const Summary& summary) {
++    if (Button("Clear")) {
++        GfxDebug::Clear();
++        selected_id = 0;
++        selected_draw = 0;
++        Refresh(true);
++    }
++    SameLine();
++    bool capture_paused = summary.paused;
++    if (Checkbox("Pause capture", &capture_paused)) {
++        GfxDebug::SetPaused(capture_paused);
++    }
++    SameLine();
++    Checkbox("Pause emulation on new error", &pause_on_new_error);
++    if (IsItemHovered()) {
++        SetTooltip("Freezes the game the moment a new error is recorded,\n"
++                   "so the broken frame stays on screen while you inspect it.");
++    }
++    SameLine();
++    Checkbox("Include existing log messages", &capture_logs);
++    if (IsItemHovered()) {
++        SetTooltip("Off by default: the list only shows problems found by the detectors in the\n"
++                   "renderer code. Turn this on to also relay LOG_WARNING/LOG_ERROR output from\n"
++                   "the renderer and the Vulkan validation layer.");
++    }
++    SameLine();
++    if (Button("Copy report")) {
++        SetClipboardText(Report(summary).c_str());
++    }
++    if (IsItemHovered()) {
++        SetTooltip("Copies every listed issue as Markdown with file:line and the code,\n"
++                   "ready to paste into a GitHub issue or PR.");
++    }
++
++    PushStyleColor(ImGuiCol_Text, ErrorColor);
++    Checkbox(fmt::format("Errors {}###gfx_errors", summary.errors).c_str(), &show_errors);
++    PopStyleColor();
++    SameLine();
++    PushStyleColor(ImGuiCol_Text, WarningColor);
++    Checkbox(fmt::format("Warnings {}###gfx_warnings", summary.warnings).c_str(), &show_warnings);
++    PopStyleColor();
++    SameLine();
++    PushStyleColor(ImGuiCol_Text, NoticeColor);
++    Checkbox(fmt::format("Notices {}###gfx_notices", summary.notices).c_str(), &show_notices);
++    PopStyleColor();
++    if (IsItemHovered()) {
++        SetTooltip("Suspicious but often harmless findings, for example an unused null texture\n"
++                   "slot. They never flag a draw. Hidden by default.");
++    }
++    SameLine();
++    Checkbox("Live only", &live_only);
++    if (IsItemHovered()) {
++        SetTooltip("Only show issues seen during the last %u frames.", GfxDebug::LiveWindowFrames);
++    }
++    if (summary.muted != 0) {
++        SameLine();
++        Checkbox(fmt::format("Show muted {}###gfx_muted", summary.muted).c_str(), &show_muted);
++    }
++    SetNextItemWidth(-FLT_MIN);
++    InputTextWithHint("##gfx_search", "Search file, function or message", search, sizeof(search));
++
++    if (GetTime() < status_until) {
++        TextColored(HealthyColor, "%s", status.c_str());
++    }
++    TextDisabled("Frame %u | last frame: %u of %u draws flagged, %u dropped | %zu of %zu issues "
++                 "shown",
++                 summary.frame, summary.flagged_draws_last_frame, summary.draws_last_frame,
++                 summary.dropped_draws_last_frame, visible.size(), issues.size());
++    if (summary.overflow != 0) {
++        TextColored(WarningColor,
++                    "%u further distinct issues were dropped (limit reached). Press Clear.",
++                    summary.overflow);
++    }
++    if (capture_logs) {
++        if (const std::string classes = LogCoverageWarning(); !classes.empty()) {
++            TextColored(WarningColor,
++                        "Log level for %s is above Warning, so log messages from there are not "
++                        "captured.",
++                        classes.c_str());
++        }
++    }
++}
++
++void GfxIssueViewer::DrawIssueTable(const Summary& summary) {
++    constexpr ImGuiTableFlags flags = ImGuiTableFlags_Resizable | ImGuiTableFlags_Sortable |
++                                      ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
++                                      ImGuiTableFlags_BordersInnerV;
++    const float height = std::max(GetContentRegionAvail().y * 0.32f, 110.0f);
++    if (!BeginTable("##gfx_issue_table", 7, flags, {0.0f, height})) {
++        return;
++    }
++    TableSetupScrollFreeze(0, 1);
++    TableSetupColumn("Sev",
++                     ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_DefaultSort |
++                         ImGuiTableColumnFlags_PreferSortDescending,
++                     56.0f);
++    TableSetupColumn("Draws",
++                     ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_PreferSortDescending,
++                     56.0f);
++    TableSetupColumn("Hits",
++                     ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_PreferSortDescending,
++                     52.0f);
++    TableSetupColumn("Last", ImGuiTableColumnFlags_WidthFixed, 76.0f);
++    TableSetupColumn("Category", ImGuiTableColumnFlags_WidthFixed, 132.0f);
++    TableSetupColumn("Where (file:line)", ImGuiTableColumnFlags_WidthFixed, 250.0f);
++    TableSetupColumn("What", ImGuiTableColumnFlags_WidthStretch);
++    TableHeadersRow();
++
++    if (const ImGuiTableSortSpecs* specs = TableGetSortSpecs()) {
++        std::ranges::stable_sort(visible, [&](size_t lhs, size_t rhs) {
++            const Issue& a = issues[lhs];
++            const Issue& b = issues[rhs];
++            for (int n = 0; n < specs->SpecsCount; ++n) {
++                const ImGuiTableColumnSortSpecs& spec = specs->Specs[n];
++                int cmp = 0;
++                switch (spec.ColumnIndex) {
++                case 0:
++                    cmp = static_cast<int>(a.severity) - static_cast<int>(b.severity);
++                    break;
++                case 1:
++                    cmp = a.affected_draws < b.affected_draws
++                              ? -1
++                              : (a.affected_draws > b.affected_draws ? 1 : 0);
++                    break;
++                case 2:
++                    cmp = a.count < b.count ? -1 : (a.count > b.count ? 1 : 0);
++                    break;
++                case 3:
++                    cmp = b.last_frame < a.last_frame ? -1 : (b.last_frame > a.last_frame ? 1 : 0);
++                    break;
++                case 4:
++                    cmp = static_cast<int>(a.category) - static_cast<int>(b.category);
++                    break;
++                case 5:
++                    cmp = a.file.compare(b.file);
++                    if (cmp == 0) {
++                        cmp = a.line - b.line;
++                    }
++                    break;
++                default:
++                    cmp = a.message.compare(b.message);
++                    break;
++                }
++                if (cmp != 0) {
++                    return spec.SortDirection == ImGuiSortDirection_Ascending ? cmp < 0 : cmp > 0;
++                }
++            }
++            return a.last_frame != b.last_frame ? a.last_frame > b.last_frame : a.id < b.id;
++        });
++    }
++
++    ImGuiListClipper clipper;
++    clipper.Begin(static_cast<int>(visible.size()));
++    while (clipper.Step()) {
++        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
++            const Issue& issue = issues[visible[row]];
++            const u32 frames_ago = FramesAgo(summary.frame, issue.last_frame);
++            const bool live = frames_ago <= GfxDebug::LiveWindowFrames;
++
++            TableNextRow();
++            TableNextColumn();
++            PushID(reinterpret_cast<const void*>(static_cast<uintptr_t>(issue.id)));
++            PushStyleColor(ImGuiCol_Text, SeverityColor(issue.severity));
++            if (Selectable(SeverityLabel(issue.severity), issue.id == selected_id,
++                           ImGuiSelectableFlags_SpanAllColumns)) {
++                selected_id = issue.id;
++                selected_draw = 0;
++            }
++            PopStyleColor();
++            if (IsItemHovered() && IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
++                OpenInEditor(issue.file, issue.line);
++            }
++            DrawRowMenu(issue);
++
++            TableNextColumn();
++            if (issue.affected_draws != 0) {
++                TextUnformatted(FormatCount(issue.affected_draws).c_str());
++            } else {
++                TextDisabled("-");
++            }
++            TableNextColumn();
++            TextUnformatted(FormatCount(issue.count).c_str());
++            TableNextColumn();
++            if (frames_ago <= 1) {
++                TextUnformatted("now");
++            } else if (live) {
++                Text("%u f ago", frames_ago);
++            } else {
++                TextDisabled("%u f ago", frames_ago);
++            }
++            TableNextColumn();
++            if (issue.source == Source::Log) {
++                Text("%s (log)", CategoryLabel(issue.category));
++            } else {
++                TextUnformatted(CategoryLabel(issue.category));
++            }
++            TableNextColumn();
++            TextUnformatted(ShortLocation(issue).c_str());
++            if (IsItemHovered()) {
++                SetTooltip("%s:%d\nin %s", RelativeSourcePath(issue.file).c_str(), issue.line,
++                           FunctionName(issue.func).c_str());
++            }
++            TableNextColumn();
++            const std::string_view first_line = FirstLine(issue.message);
++            TextUnformatted(first_line.data(), first_line.data() + first_line.size());
++            PopID();
++        }
++    }
++    EndTable();
++}
++
++void GfxIssueViewer::DrawDrawsTable(const Summary& summary) {
++    constexpr ImGuiTableFlags flags = ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg |
++                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV;
++    const float height = std::max(GetContentRegionAvail().y * 0.32f, 110.0f);
++    if (draws.empty()) {
++        TextDisabled("No draw has been flagged. Draws that run with an approximated or ignored "
++                     "state, or that get dropped, are listed here.");
++        Dummy({0.0f, height - GetTextLineHeightWithSpacing()});
++        return;
++    }
++    if (!BeginTable("##gfx_draw_table", 6, flags, {0.0f, height})) {
++        return;
++    }
++    TableSetupScrollFreeze(0, 1);
++    TableSetupColumn("Frame", ImGuiTableColumnFlags_WidthFixed, 62.0f);
++    TableSetupColumn("Draw", ImGuiTableColumnFlags_WidthFixed, 72.0f);
++    TableSetupColumn("Shaders", ImGuiTableColumnFlags_WidthFixed, 250.0f);
++    TableSetupColumn("Problems", ImGuiTableColumnFlags_WidthFixed, 66.0f);
++    TableSetupColumn("First problem (file:line)", ImGuiTableColumnFlags_WidthFixed, 250.0f);
++    TableSetupColumn("What", ImGuiTableColumnFlags_WidthStretch);
++    TableHeadersRow();
++
++    const int count = static_cast<int>(draws.size());
++    ImGuiListClipper clipper;
++    clipper.Begin(count);
++    while (clipper.Step()) {
++        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
++            const FlaggedDraw& draw = draws[count - 1 - row];
++            const Issue* first = draw.issue_count != 0 ? FindIssue(draw.issue_ids[0]) : nullptr;
++
++            TableNextRow();
++            TableNextColumn();
++            PushID(reinterpret_cast<const void*>(static_cast<uintptr_t>(draw.serial)));
++            const bool live = FramesAgo(summary.frame, draw.frame) <= GfxDebug::LiveWindowFrames;
++            if (!live) {
++                PushStyleColor(ImGuiCol_Text, GetStyleColorVec4(ImGuiCol_TextDisabled));
++            }
++            if (Selectable(fmt::format("{}", draw.frame).c_str(), draw.serial == selected_draw,
++                           ImGuiSelectableFlags_SpanAllColumns)) {
++                selected_draw = draw.serial;
++                if (first) {
++                    selected_id = first->id;
++                }
++            }
++            TableNextColumn();
++            Text("%s #%u", draw.compute ? "Disp" : "Draw", draw.draw_index);
++            TableNextColumn();
++            TextUnformatted(ShortStages(draw.stage_hashes).c_str());
++            TableNextColumn();
++            Text("%u", draw.total_issues);
++            TableNextColumn();
++            if (first) {
++                PushStyleColor(ImGuiCol_Text, SeverityColor(first->severity));
++                TextUnformatted(ShortLocation(*first).c_str());
++                PopStyleColor();
++            } else {
++                TextDisabled("(cleared)");
++            }
++            TableNextColumn();
++            if (first) {
++                const std::string_view first_line = FirstLine(first->message);
++                TextUnformatted(first_line.data(), first_line.data() + first_line.size());
++            }
++            if (!live) {
++                PopStyleColor();
++            }
++            PopID();
++        }
++    }
++    EndTable();
++}
++
++void GfxIssueViewer::DrawRowMenu(const Issue& issue) {
++    if (!BeginPopupContextItem("##gfx_row_menu")) {
++        return;
++    }
++    selected_id = issue.id;
++    selected_draw = 0;
++    if (MenuItem("Open in editor")) {
++        OpenInEditor(issue.file, issue.line);
++    }
++    if (MenuItem("Copy source location")) {
++        SetClipboardText(Location(issue).c_str());
++    }
++    if (MenuItem("Copy as Markdown")) {
++        SetClipboardText(Markdown(issue, 4).c_str());
++    }
++    Separator();
++    if (MenuItem(issue.muted ? "Unmute this issue" : "Mute this issue")) {
++        GfxDebug::SetMuted(issue.id, !issue.muted);
++        Refresh(true);
++    }
++    EndPopup();
++}
++
++void GfxIssueViewer::DrawCode(const Issue& issue) {
++    if (code_issue_id != issue.id) {
++        code_issue_id = issue.id;
++        code_scope = 0;
++    }
++    code_scope = std::min(code_scope, issue.scope_count);
++
++    std::string file = issue.file;
++    std::string signature = issue.signature;
++    std::string func = issue.func;
++    int line = issue.line;
++    if (code_scope != 0) {
++        const auto& scope = issue.scopes[code_scope - 1];
++        file = scope.file;
++        line = scope.line;
++        func = scope.func;
++        signature = scope.signature ? scope.signature : "";
++    }
++
++    if (code_scope == 0) {
++        TextDisabled(issue.source == Source::Detector ? "Detector in %s" : "Log call in %s",
++                     FunctionName(func).c_str());
++    } else {
++        TextDisabled("Caller %s", FunctionName(func).c_str());
++        SameLine();
++        if (SmallButton("Back to the issue")) {
++            code_scope = 0;
++        }
++    }
++    SameLine();
++    if (SmallButton(code_context > 6 ? "Less context" : "More context")) {
++        code_context = code_context > 6 ? 6 : 18;
++    }
++
++    const SourceFile& source = source_cache.Get(file, Options.source_root, GetTime());
++    if (!source.found) {
++        TextColored(WarningColor, "Source file not found on this machine:");
++        TextDisabled("%s", file.c_str());
++        PushTextWrapPos(0.0f);
++        TextUnformatted("Set 'Source root' in GPU Tools > Options to the folder that contains "
++                        "'src', or run the emulator on the machine that built it.");
++        PopTextWrapPos();
++        return;
++    }
++    const CodeSpan span = LocateCode(source, line, signature);
++    SameLine();
++    if (SmallButton("Open this line in editor")) {
++        OpenInEditor(file, span.first);
++    }
++    if (span.checked && !span.matched) {
++        TextColored(WarningColor,
++                    "The detector's text is not in this file any more: the source on disk differs "
++                    "from the running build, so the lines below may not match.");
++    } else if (span.drift > 0) {
++        TextColored(WarningColor,
++                    "The source changed since this build: this code is now %d lines away from "
++                    "where the binary says.",
++                    span.drift);
++    }
++
++    const int total = static_cast<int>(source.lines.size());
++    const int from = std::max(1, span.first - code_context);
++    int to = std::min(total, span.last + std::max(code_context - 2, 3));
++    to = std::min(to, from + 59);
++
++    const float line_height = GetTextLineHeightWithSpacing();
++    const int rows = to - from + 1;
++    const float child_height = std::min<float>(rows, 21) * line_height + GetStyle().ScrollbarSize +
++                               GetStyle().WindowPadding.y * 2.0f;
++    float text_width = 0.0f;
++    for (int n = from; n <= to; ++n) {
++        text_width = std::max(text_width, CalcTextSize(ExpandTabs(source.lines[n - 1]).c_str()).x);
++    }
++    const float gutter = CalcTextSize("00000 > ").x;
++
++    PushStyleColor(ImGuiCol_ChildBg, ImVec4{0.07f, 0.07f, 0.08f, 1.0f});
++    if (BeginChild("##gfx_code", {0.0f, child_height}, 0, ImGuiWindowFlags_HorizontalScrollbar)) {
++        ImDrawList* draw_list = GetWindowDrawList();
++        ImVec4 hot_color = SeverityColor(issue.severity);
++        hot_color.w = 0.30f;
++        const ImU32 hot_fill = ColorConvertFloat4ToU32(hot_color);
++        const float row_width = std::max(GetContentRegionAvail().x, gutter + text_width + 8.0f);
++        for (int n = from; n <= to; ++n) {
++            const bool hot = n >= span.first && n <= span.last;
++            const ImVec2 origin = GetCursorScreenPos();
++            if (hot) {
++                draw_list->AddRectFilled(origin, {origin.x + row_width, origin.y + line_height},
++                                         hot_fill);
++            }
++            TextDisabled("%5d", n);
++            SameLine(0.0f, 0.0f);
++            TextUnformatted(hot ? " > " : "   ");
++            SameLine(0.0f, 0.0f);
++
++            const std::string text = ExpandTabs(source.lines[n - 1]);
++            const size_t comment = FindLineComment(text);
++            if (comment == std::string::npos) {
++                TextUnformatted(text.c_str(), text.c_str() + text.size());
++            } else {
++                if (comment != 0) {
++                    TextUnformatted(text.c_str(), text.c_str() + comment);
++                    SameLine(0.0f, 0.0f);
++                }
++                TextColored(CommentColor, "%s", text.c_str() + comment);
++            }
++        }
++    }
++    EndChild();
++    PopStyleColor();
++}
++
++void GfxIssueViewer::DrawDetails() {
++    const Issue* issue = FindIssue(selected_id);
++    if (!issue) {
++        Spacing();
++        TextDisabled("Select an issue above to see the code behind it.");
++        return;
++    }
++    PushID(reinterpret_cast<const void*>(static_cast<uintptr_t>(issue->id)));
++
++    SeparatorText("Where");
++    PushStyleColor(ImGuiCol_Text, SeverityColor(issue->severity));
++    TextUnformatted(Location(*issue).c_str());
++    PopStyleColor();
++    SameLine();
++    CopyButton("copy_location", Location(*issue));
++    SameLine();
++    if (SmallButton("Open in editor")) {
++        OpenInEditor(issue->file, issue->line);
++    }
++    SameLine();
++    if (SmallButton(issue->muted ? "Unmute" : "Mute")) {
++        GfxDebug::SetMuted(issue->id, !issue->muted);
++        Refresh(true);
++    }
++    if (issue->func == "lambda" || issue->func == "operator()") {
++        TextUnformatted("in a lambda (see 'Reached via' for the enclosing function)");
++    } else {
++        Text("in %s", FunctionName(issue->func).c_str());
++    }
++    TextDisabled("%s", issue->file.c_str());
++
++    SeparatorText("Code");
++    DrawCode(*issue);
++
++    SeparatorText("What is wrong");
++    PushTextWrapPos(0.0f);
++    TextUnformatted(issue->message.empty() ? "(no message recorded)" : issue->message.c_str());
++    PopTextWrapPos();
++    if (issue->recent_messages.size() > 1 &&
++        TreeNode("others", "Other messages seen at this line (%zu)",
++                 issue->recent_messages.size() - 1)) {
++        for (const std::string& other : issue->recent_messages) {
++            if (other != issue->message) {
++                BulletText("%s", other.c_str());
++            }
++        }
++        TreePop();
++    }
++
++    if (issue->scope_count != 0) {
++        SeparatorText("Reached via (innermost first)");
++        for (u32 i = 0; i < issue->scope_count; ++i) {
++            const auto& scope = issue->scopes[i];
++            PushID(static_cast<int>(i));
++            if (SmallButton("View code")) {
++                code_scope = i + 1;
++            }
++            PopID();
++            SameLine();
++            Text("%s:%d  %s", RelativeSourcePath(scope.file).c_str(), scope.line,
++                 FunctionName(scope.func).c_str());
++        }
++    }
++
++    SeparatorText("When");
++    if (issue->affected_draws != 0) {
++        Text("Affected %llu draw(s). Detected %llu time(s) across %u frame(s), first at frame %u, "
++             "last at frame %u",
++             static_cast<unsigned long long>(issue->affected_draws),
++             static_cast<unsigned long long>(issue->count), issue->frames_seen, issue->first_frame,
++             issue->last_frame);
++    } else {
++        Text("Detected %llu time(s) across %u frame(s), first at frame %u, last at frame %u",
++             static_cast<unsigned long long>(issue->count), issue->frames_seen, issue->first_frame,
++             issue->last_frame);
++    }
++    Text("Thread: %s", issue->thread.c_str());
++
++    if (HasStageHashes(issue->stage_hashes)) {
++        SeparatorText("Shaders bound at the time");
++        TextDisabled(
++            "Draw #%u of the frame. Search these names in GPU Tools > Show loaded shaders.",
++            issue->draw_index);
++        for (u32 slot = 0; slot < GfxDebug::StageSlots; ++slot) {
++            if (issue->stage_hashes[slot] == 0) {
++                continue;
++            }
++            const std::string hash = fmt::format("{:#018x}", issue->stage_hashes[slot]);
++            Text("%s  %s", StageName(slot), hash.c_str());
++            SameLine();
++            PushID(static_cast<int>(slot));
++            CopyButton("copy_hash", hash);
++            PopID();
++        }
++    }
++
++    const auto draw = std::ranges::find(draws, selected_draw, &FlaggedDraw::serial);
++    const bool in_draw =
++        draw != draws.end() &&
++        std::find(draw->issue_ids.begin(), draw->issue_ids.begin() + draw->issue_count,
++                  issue->id) != draw->issue_ids.begin() + draw->issue_count;
++    if (in_draw && draw->total_issues > 1) {
++        SeparatorText("Other problems in this draw");
++        for (u32 i = 0; i < draw->issue_count; ++i) {
++            const Issue* other = FindIssue(draw->issue_ids[i]);
++            if (!other || other->id == issue->id) {
++                continue;
++            }
++            PushID(static_cast<int>(i));
++            PushStyleColor(ImGuiCol_Text, SeverityColor(other->severity));
++            if (Selectable(fmt::format("{}  {}", ShortLocation(*other), FirstLine(other->message))
++                               .c_str())) {
++                selected_id = other->id;
++            }
++            PopStyleColor();
++            PopID();
++        }
++        if (draw->total_issues > draw->issue_count) {
++            TextDisabled("... and %u more", draw->total_issues - draw->issue_count);
++        }
++    }
++
++    SeparatorText("What this usually means");
++    PushTextWrapPos(0.0f);
++    TextUnformatted(CategoryHint(issue->category));
++    PopTextWrapPos();
++
++    SeparatorText("Share");
++    if (Button("Copy as Markdown")) {
++        SetClipboardText(Markdown(*issue, 4).c_str());
++    }
++    PopID();
++}
++
++} // namespace Core::Devtools::Widget
+diff --git a/src/core/devtools/widget/gfx_issues.h b/src/core/devtools/widget/gfx_issues.h
+new file mode 100644
+index 0000000..9e3468d
+--- /dev/null
++++ b/src/core/devtools/widget/gfx_issues.h
+@@ -0,0 +1,67 @@
++//  SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++//  SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "common/types.h"
++#include "source_view.h"
++#include "video_core/gfx_issue_tracker.h"
++
++namespace Core::Devtools::Widget {
++
++class GfxIssueViewer {
++public:
++    bool open = false;
++    bool show_badge = false;
++    bool pause_on_new_error = false;
++    bool live_only = false;
++    bool show_notices = false;
++    bool show_muted = false;
++    bool capture_logs = false;
++
++    void Update();
++    void DrawBadge();
++    void Draw();
++    void Select(u64 issue_id);
++
++private:
++    void Refresh(bool force = false);
++    void DrawToolbar(const GfxDebug::Summary& summary);
++    void DrawIssueTable(const GfxDebug::Summary& summary);
++    void DrawDrawsTable(const GfxDebug::Summary& summary);
++    void DrawRowMenu(const GfxDebug::Issue& issue);
++    void DrawDetails();
++    void DrawCode(const GfxDebug::Issue& issue);
++    void RebuildVisible(u32 frame);
++    void SetStatus(std::string text);
++    void OpenInEditor(const std::string& file, int line);
++    std::string Markdown(const GfxDebug::Issue& issue, int context_lines);
++    std::string Report(const GfxDebug::Summary& summary);
++    const GfxDebug::Issue* FindIssue(u64 id) const;
++
++    std::vector<GfxDebug::Issue> issues;
++    std::vector<GfxDebug::FlaggedDraw> draws;
++    std::unordered_map<u64, size_t> issue_index;
++    std::vector<size_t> visible;
++    SourceCache source_cache;
++    std::string status;
++    double status_until = 0.0;
++    double last_refresh = -1.0;
++    u64 selected_id = 0;
++    u64 selected_draw = 0;
++    u64 code_issue_id = 0;
++    u32 code_scope = 0;
++    int code_context = 6;
++    u32 seen_error_serial = 0;
++    bool armed = false;
++    bool badge_pinned = true;
++    bool show_errors = true;
++    bool show_warnings = true;
++    char search[128]{};
++};
++
++} // namespace Core::Devtools::Widget
+diff --git a/src/core/devtools/widget/source_view.cpp b/src/core/devtools/widget/source_view.cpp
+new file mode 100644
+index 0000000..0bced78
+--- /dev/null
++++ b/src/core/devtools/widget/source_view.cpp
+@@ -0,0 +1,232 @@
++//  SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++//  SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <cctype>
++#include <fstream>
++#include <iterator>
++
++#include "source_view.h"
++
++namespace Core::Devtools::Widget {
++
++namespace {
++
++constexpr std::uintmax_t MaxSourceSize = 8u << 20;
++constexpr size_t MaxCachedFiles = 24;
++constexpr size_t MaxSignatureLength = 96;
++constexpr int MaxStatementLines = 40;
++constexpr double RecheckInterval = 2.0;
++
++std::string Squash(std::string_view text) {
++    std::string out;
++    out.reserve(text.size());
++    for (const char c : text) {
++        if (!std::isspace(static_cast<unsigned char>(c))) {
++            out += c;
++        }
++    }
++    return out;
++}
++
++std::string ResolvePath(const std::string& file, const std::string& source_root) {
++    std::error_code ec;
++    if (std::filesystem::is_regular_file(file, ec)) {
++        return file;
++    }
++    if (source_root.empty()) {
++        return {};
++    }
++    const std::filesystem::path root{source_root};
++    const std::string relative = RelativeSourcePath(file);
++    std::vector<std::filesystem::path> candidates{root / relative};
++    if (relative.starts_with("src/")) {
++        candidates.push_back(root / relative.substr(4));
++    }
++    for (const auto& candidate : candidates) {
++        if (std::filesystem::is_regular_file(candidate, ec)) {
++            return candidate.string();
++        }
++    }
++    return {};
++}
++
++void Index(SourceFile& source, const std::string& content) {
++    source.lines.clear();
++    source.squashed.clear();
++    source.line_offsets.clear();
++    source.squashed.reserve(content.size());
++    size_t begin = 0;
++    while (begin <= content.size()) {
++        size_t end = content.find('\n', begin);
++        const bool last = end == std::string::npos;
++        if (last) {
++            end = content.size();
++        }
++        std::string line = content.substr(begin, end - begin);
++        if (!line.empty() && line.back() == '\r') {
++            line.pop_back();
++        }
++        source.line_offsets.push_back(static_cast<u32>(source.squashed.size()));
++        for (const char c : line) {
++            if (!std::isspace(static_cast<unsigned char>(c))) {
++                source.squashed += c;
++            }
++        }
++        source.lines.push_back(std::move(line));
++        if (last) {
++            break;
++        }
++        begin = end + 1;
++    }
++    if (source.lines.size() > 1 && source.lines.back().empty()) {
++        source.lines.pop_back();
++        source.line_offsets.pop_back();
++    }
++    source.line_offsets.push_back(static_cast<u32>(source.squashed.size()));
++}
++
++int LineOfOffset(const SourceFile& source, size_t offset) {
++    const auto it = std::upper_bound(source.line_offsets.begin(), source.line_offsets.end() - 1,
++                                     static_cast<u32>(offset));
++    return static_cast<int>(it - source.line_offsets.begin());
++}
++
++int StatementEnd(const std::vector<std::string>& lines, int start) {
++    int depth = 0;
++    bool opened = false;
++    const int limit = std::min<int>(static_cast<int>(lines.size()), start + MaxStatementLines);
++    for (int i = start; i <= limit; ++i) {
++        const std::string& text = lines[i - 1];
++        bool in_string = false;
++        bool in_char = false;
++        for (size_t c = 0; c < text.size(); ++c) {
++            const char ch = text[c];
++            if (in_string || in_char) {
++                if (ch == '\\') {
++                    ++c;
++                } else if ((in_string && ch == '"') || (in_char && ch == '\'')) {
++                    in_string = in_char = false;
++                }
++                continue;
++            }
++            if (ch == '"') {
++                in_string = true;
++            } else if (ch == '\'') {
++                in_char = true;
++            } else if (ch == '/' && c + 1 < text.size() && text[c + 1] == '/') {
++                break;
++            } else if (ch == '(') {
++                ++depth;
++                opened = true;
++            } else if (ch == ')') {
++                --depth;
++            } else if (ch == ';' && opened && depth <= 0) {
++                return i;
++            }
++        }
++    }
++    return start;
++}
++
++} // Anonymous namespace
++
++std::string RelativeSourcePath(std::string path) {
++    std::ranges::replace(path, '\\', '/');
++    const auto pos = path.rfind("/src/");
++    return pos == std::string::npos ? path : path.substr(pos + 1);
++}
++
++size_t FindLineComment(std::string_view line) {
++    bool in_string = false;
++    bool in_char = false;
++    for (size_t c = 0; c < line.size(); ++c) {
++        const char ch = line[c];
++        if (in_string || in_char) {
++            if (ch == '\\') {
++                ++c;
++            } else if ((in_string && ch == '"') || (in_char && ch == '\'')) {
++                in_string = in_char = false;
++            }
++            continue;
++        }
++        if (ch == '"') {
++            in_string = true;
++        } else if (ch == '\'') {
++            in_char = true;
++        } else if (ch == '/' && c + 1 < line.size() && line[c + 1] == '/') {
++            return c;
++        }
++    }
++    return std::string_view::npos;
++}
++
++const SourceFile& SourceCache::Get(const std::string& file, const std::string& source_root,
++                                   double now) {
++    if (files.size() > MaxCachedFiles && !files.contains(file)) {
++        files.clear();
++    }
++    SourceFile& entry = files[file];
++    if (entry.checked_at != 0.0 && now - entry.checked_at < RecheckInterval) {
++        return entry;
++    }
++    entry.checked_at = now > 0.0 ? now : 1e-9;
++
++    const std::string path = ResolvePath(file, source_root);
++    std::error_code ec;
++    if (path.empty() || std::filesystem::file_size(path, ec) > MaxSourceSize || ec) {
++        entry.found = false;
++        entry.resolved_path.clear();
++        return entry;
++    }
++    const auto modified = std::filesystem::last_write_time(path, ec);
++    if (entry.found && entry.resolved_path == path && !ec && modified == entry.modified) {
++        return entry;
++    }
++    std::ifstream stream{path, std::ios::binary};
++    if (!stream) {
++        entry.found = false;
++        return entry;
++    }
++    const std::string content{std::istreambuf_iterator<char>{stream},
++                              std::istreambuf_iterator<char>{}};
++    Index(entry, content);
++    entry.found = true;
++    entry.resolved_path = path;
++    entry.modified = modified;
++    return entry;
++}
++
++CodeSpan LocateCode(const SourceFile& source, int reported_line, std::string_view signature) {
++    CodeSpan span;
++    const int total = static_cast<int>(source.lines.size());
++    if (total == 0) {
++        return span;
++    }
++    const int line = std::clamp(reported_line, 1, total);
++    span.first = span.last = line;
++    if (signature.empty()) {
++        return span;
++    }
++
++    span.checked = true;
++    std::string needle = Squash(signature);
++    needle.resize(std::min(needle.size(), MaxSignatureLength));
++    int best_distance = -1;
++    for (size_t pos = source.squashed.find(needle); pos != std::string::npos;
++         pos = source.squashed.find(needle, pos + 1)) {
++        const int start = LineOfOffset(source, pos);
++        const int end = StatementEnd(source.lines, start);
++        const int distance = line < start ? start - line : (line > end ? line - end : 0);
++        if (best_distance < 0 || distance < best_distance) {
++            best_distance = distance;
++            span.first = start;
++            span.last = end;
++        }
++    }
++    span.matched = best_distance >= 0;
++    span.drift = std::max(best_distance, 0);
++    return span;
++}
++
++} // namespace Core::Devtools::Widget
+diff --git a/src/core/devtools/widget/source_view.h b/src/core/devtools/widget/source_view.h
+new file mode 100644
+index 0000000..a6b35ee
+--- /dev/null
++++ b/src/core/devtools/widget/source_view.h
+@@ -0,0 +1,46 @@
++//  SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++//  SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <filesystem>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <vector>
++
++#include "common/types.h"
++
++namespace Core::Devtools::Widget {
++
++struct SourceFile {
++    bool found{};
++    std::string resolved_path;
++    std::vector<std::string> lines;
++    std::string squashed;
++    std::vector<u32> line_offsets;
++    std::filesystem::file_time_type modified{};
++    double checked_at{};
++};
++
++struct CodeSpan {
++    int first{};
++    int last{};
++    int drift{};
++    bool checked{};
++    bool matched{};
++};
++
++class SourceCache {
++public:
++    const SourceFile& Get(const std::string& file, const std::string& source_root, double now);
++
++private:
++    std::unordered_map<std::string, SourceFile> files;
++};
++
++std::string RelativeSourcePath(std::string path);
++CodeSpan LocateCode(const SourceFile& source, int reported_line, std::string_view signature);
++size_t FindLineComment(std::string_view line);
++
++} // namespace Core::Devtools::Widget
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+index 28904ba..b7df71d 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+@@ -5,6 +5,7 @@
+ #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
+ #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+ #include "shader_recompiler/ir/microinstruction.h"
++#include "video_core/gfx_issue_tracker.h"
+ 
+ namespace Shader::Backend::SPIRV {
+ 
+@@ -319,6 +320,10 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod
+         } else {
+             if (Sirit::ValidId(ms)) {
+                 LOG_ERROR(Render_Recompiler, "image is not MS but ms operand is provided");
++                GFX_ISSUE(Warning, Shader,
++                          "A multisample index is supplied for an image that is not multisampled, "
++                          "so the image fetch carries an invalid Sample operand and returns "
++                          "undefined texels.");
+             }
+             operands.Add(spv::ImageOperandsMask::Lod, lod);
+             operands.Add(spv::ImageOperandsMask::Sample, ms);
+diff --git a/src/shader_recompiler/frontend/translate/translate.cpp b/src/shader_recompiler/frontend/translate/translate.cpp
+index 1592891..dbfa256 100644
+--- a/src/shader_recompiler/frontend/translate/translate.cpp
++++ b/src/shader_recompiler/frontend/translate/translate.cpp
+@@ -15,6 +15,7 @@
+ #include "shader_recompiler/profile.h"
+ #include "shader_recompiler/runtime_info.h"
+ #include "video_core/amdgpu/resource.h"
++#include "video_core/gfx_issue_tracker.h"
+ 
+ #include <algorithm>
+ #include <numbers>
+@@ -578,10 +579,16 @@ T Translator::GetSrc16(const InstOperand& operand) {
+         break;
+     case OperandField::Sdwa:
+         LOG_ERROR(Render_Recompiler, "unhandled SDWA");
++        GFX_ISSUE(Error, Shader,
++                  "SDWA operand selection is not implemented and the operand is replaced by 0, so "
++                  "the shader computes wrong values.");
+         value = get_imm(0U);
+         break;
+     case OperandField::Dpp:
+         LOG_ERROR(Render_Recompiler, "unhandled DPP");
++        GFX_ISSUE(Error, Shader,
++                  "DPP cross-lane operand selection is not implemented and the operand is "
++                  "replaced by 0, so the shader computes wrong values.");
+         value = get_imm(0U);
+         break;
+     case OperandField::VccLo:
+@@ -1224,10 +1231,18 @@ void Translator::EmitFetch(const GcnInst& inst) {
+     }
+ }
+ 
+-void Translator::LogMissingOpcode(const GcnInst& inst) {
++void Translator::LogMissingOpcode(const GcnInst& inst, std::source_location location) {
+     LOG_ERROR(Render_Recompiler, "Unknown opcode {} ({}, category = {})",
+               magic_enum::enum_name(inst.opcode), u32(inst.opcode),
+               magic_enum::enum_name(inst.category));
++    GfxDebug::ReportKeyed(GfxDebug::Severity::Error, GfxDebug::Category::Shader,
++                          {location.file_name(), static_cast<int>(location.line()),
++                           location.function_name(), "LogMissingOpcode"},
++                          magic_enum::enum_name(inst.opcode),
++                          "GCN opcode {} ({}) has no translation in this {} switch, so the "
++                          "instruction is dropped and the shader computes wrong results.",
++                          magic_enum::enum_name(inst.opcode), u32(inst.opcode),
++                          magic_enum::enum_name(inst.category));
+     info.translation_failed = true;
+ }
+ 
+diff --git a/src/shader_recompiler/frontend/translate/translate.h b/src/shader_recompiler/frontend/translate/translate.h
+index 956d09d..1f312ab 100644
+--- a/src/shader_recompiler/frontend/translate/translate.h
++++ b/src/shader_recompiler/frontend/translate/translate.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <source_location>
+ #include <span>
+ #include <unordered_map>
+ #include "shader_recompiler/frontend/fetch_shader.h"
+@@ -393,7 +394,8 @@ private:
+     IR::U32 AlphaToMaskLevel(const IR::U32& packed, AmdGpu::ShaderExportFormat format);
+     void ExportAlphaToMask(const IR::U32& level);
+     IR::U32 ReplicateSampleMask(const IR::U32& mask, u32 log2_samples);
+-    void LogMissingOpcode(const GcnInst& inst);
++    void LogMissingOpcode(const GcnInst& inst,
++                          std::source_location location = std::source_location::current());
+ 
+     IR::VectorReg GetScratchVgpr(u32 offset);
+ 
+diff --git a/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp b/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
+index 67d361a..48a78e1 100644
+--- a/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
++++ b/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
+@@ -22,6 +22,7 @@
+ #include "shader_recompiler/ir/reg.h"
+ #include "shader_recompiler/ir/srt_gvn_table.h"
+ #include "shader_recompiler/ir/value.h"
++#include "video_core/gfx_issue_tracker.h"
+ 
+ #ifdef ARCH_X86_64
+ 
+@@ -562,6 +563,10 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
+     default:
+         LOG_ERROR(Render_Recompiler, "Unexpected instruction for offset computation, {}",
+                   magic_enum::enum_name(inst->GetOpcode()));
++        GFX_ISSUE_KEYED(Error, Shader, magic_enum::enum_name(inst->GetOpcode()),
++                        "The SRT walker cannot compute an offset through IR instruction {}, so "
++                        "resources reached through it are fetched from the wrong place.",
++                        magic_enum::enum_name(inst->GetOpcode()));
+         return false;
+     }
+ }
+@@ -595,6 +600,9 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
+ 
+     if (!PushPtr(c, pass_info, off_dw)) {
+         LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
++        GFX_ISSUE(Error, Shader,
++                  "The SRT walker failed to compute a pointer offset, so a whole level of the "
++                  "user data tree is not flattened and its resources read wrong data.");
+         return;
+     }
+     PassInfo::PtrUserList* use_list = pass_info.GetUsesAsPointer(subtree);
+@@ -611,6 +619,9 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
+         } else {
+             if (!ComputeOffset(c, r10d, pass_info, src_off_dw)) {
+                 LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
++                GFX_ISSUE(Error, Shader,
++                          "The SRT walker failed to compute a source offset, so one value of the "
++                          "user data tree is skipped and its resource reads wrong data.");
+                 continue;
+             }
+             c.shl(r10d, 2);
+diff --git a/src/shader_recompiler/ir/passes/lower_buffer_format_to_raw.cpp b/src/shader_recompiler/ir/passes/lower_buffer_format_to_raw.cpp
+index c430b9a..f1b0782 100644
+--- a/src/shader_recompiler/ir/passes/lower_buffer_format_to_raw.cpp
++++ b/src/shader_recompiler/ir/passes/lower_buffer_format_to_raw.cpp
+@@ -7,6 +7,7 @@
+ #include "shader_recompiler/ir/program.h"
+ #include "shader_recompiler/ir/reinterpret.h"
+ #include "video_core/amdgpu/resource.h"
++#include "video_core/gfx_issue_tracker.h"
+ 
+ namespace Shader::Optimization {
+ 
+@@ -214,6 +215,9 @@ static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info)
+ 
+     if (data_format == AmdGpu::DataFormat::FormatInvalid) {
+         LOG_WARNING(Render_Recompiler, "Skipping lowering for null buffer sharp");
++        GFX_ISSUE(Notice, Shader,
++                  "A typed buffer access goes through a null buffer sharp, so its loads are "
++                  "replaced by zero and its stores are dropped.");
+         if (IsBufferFormatLoad(inst)) {
+             inst.ReplaceUsesWithAndRemove(
+                 ir.CompositeConstruct(ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f)));
+diff --git a/src/shader_recompiler/ir/passes/resource_patching_pass.cpp b/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+index 9136073..9ca0161 100644
+--- a/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
++++ b/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+@@ -13,6 +13,7 @@
+ #include "shader_recompiler/profile.h"
+ #include "shader_recompiler/resource.h"
+ #include "video_core/amdgpu/resource.h"
++#include "video_core/gfx_issue_tracker.h"
+ 
+ namespace Shader::Optimization {
+ namespace {
+@@ -174,6 +175,9 @@ SharpLocation SharpLocationFromSource(const IR::Inst* inst) {
+     }
+     if (location == 0) {
+         LOG_WARNING(Render_Recompiler, "Sharp source was not flatenned");
++        GFX_ISSUE(Warning, Shader,
++                  "A resource sharp could not be traced back to the flattened user data, so the "
++                  "shader may read the wrong texture or buffer.");
+         return UNKNOWN_LOCATION;
+     }
+     return location;
+diff --git a/src/shader_recompiler/ir/position.h b/src/shader_recompiler/ir/position.h
+index a20f2cc..a35c2b2 100644
+--- a/src/shader_recompiler/ir/position.h
++++ b/src/shader_recompiler/ir/position.h
+@@ -7,6 +7,7 @@
+ #include "common/logging/log.h"
+ #include "shader_recompiler/ir/ir_emitter.h"
+ #include "shader_recompiler/runtime_info.h"
++#include "video_core/gfx_issue_tracker.h"
+ 
+ namespace Shader::IR {
+ 
+@@ -76,6 +77,10 @@ inline void ExportPosition(IREmitter& ir, const StageRuntimeInfo& stage,
+     case Output::None:
+         LOG_WARNING(Render_Recompiler, "The {} component of {} isn't mapped, skipping",
+                     "xyzw"[comp], NameOf(attribute));
++        GFX_ISSUE(Warning, Shader,
++                  "The {} component of {} is not mapped to any output and is dropped, so the "
++                  "exported vertex data is incomplete.",
++                  "xyzw"[comp], NameOf(attribute));
+         break;
+     default:
+         UNREACHABLE_MSG("Unhandled output {} on attribute {}", u32(output), NameOf(attribute));
+diff --git a/src/video_core/gfx_issue_tracker.cpp b/src/video_core/gfx_issue_tracker.cpp
+new file mode 100644
+index 0000000..fc05c5f
+--- /dev/null
++++ b/src/video_core/gfx_issue_tracker.cpp
+@@ -0,0 +1,542 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <atomic>
++#include <deque>
++#include <mutex>
++#include <unordered_map>
++#include <unordered_set>
++#include <fmt/format.h>
++
++#include "common/logging/log.h"
++#include "common/thread.h"
++#include "video_core/gfx_issue_tracker.h"
++
++namespace GfxDebug {
++
++namespace {
++
++constexpr size_t MaxIssues = 1024;
++constexpr size_t MaxRecentMessages = 8;
++constexpr size_t MaxMessageLength = 512;
++constexpr size_t MaxFlaggedDraws = 256;
++constexpr size_t MaxFlaggedShaders = 4096;
++constexpr size_t MaxIssuesPerShader = 8;
++constexpr u32 MaxTrackedScopes = 16;
++constexpr u64 FullDetailOccurrences = 4;
++
++struct ThreadContext {
++    std::array<const SourceLoc*, MaxTrackedScopes> scopes{};
++    u32 depth{};
++    u32 draw_frame{};
++    u32 draw_index{};
++    bool draw_active{};
++    bool draw_compute{};
++    u64 draw_flag_serial{};
++    std::array<u64, 8> draw_issue_ids{};
++    u32 draw_issue_count{};
++    std::array<u64, StageSlots> stage_hashes{};
++    u64 compiling_shader{};
++    u32 log_suppression{};
++};
++
++thread_local ThreadContext thread_context;
++
++struct State {
++    std::mutex mutex;
++    std::vector<Issue> issues;
++    std::vector<u32> last_message_frame;
++    std::unordered_map<u64, size_t> index;
++    std::unordered_set<u64> muted_ids;
++    std::deque<FlaggedDraw> flagged_draws;
++    std::unordered_map<u64, std::vector<u64>> flagged_shaders;
++    u64 draw_serial{};
++    u32 overflow{};
++    u64 total_reports{};
++    u32 error_serial{};
++    std::atomic<u32> frame{0};
++    std::atomic<bool> paused{false};
++    std::atomic<bool> capture_logs{false};
++    std::atomic<bool> has_flagged_shaders{false};
++    std::atomic<u32> draws_current{0};
++    std::atomic<u32> draws_last{0};
++    std::atomic<u32> flagged_current{0};
++    std::atomic<u32> flagged_last{0};
++    std::atomic<u64> flagged_total{0};
++    std::atomic<u32> dropped_draws_current{0};
++    std::atomic<u32> dropped_draws_last{0};
++    std::atomic<u64> dropped_draws_total{0};
++};
++
++State& GetState() {
++    static State* const state = new State;
++    return *state;
++}
++
++u64 HashSite(std::string_view file, int line, std::string_view key) {
++    constexpr u64 prime = 0x100000001b3ull;
++    u64 hash = 0xcbf29ce484222325ull;
++    const auto mix = [&hash](std::string_view text) {
++        for (const unsigned char c : text) {
++            hash = (hash ^ c) * prime;
++        }
++    };
++    mix(file);
++    hash = (hash ^ static_cast<u64>(line)) * prime;
++    mix(key);
++    return hash;
++}
++
++FlaggedDraw* FindDrawEntry(State& state, u64 serial) {
++    if (serial == 0 || state.flagged_draws.empty()) {
++        return nullptr;
++    }
++    const u64 first = state.flagged_draws.front().serial;
++    if (serial < first || serial - first >= state.flagged_draws.size()) {
++        return nullptr;
++    }
++    return &state.flagged_draws[serial - first];
++}
++
++FlaggedDraw& EnsureDrawEntry(State& state, ThreadContext& context, u32 frame) {
++    if (FlaggedDraw* existing = FindDrawEntry(state, context.draw_flag_serial)) {
++        return *existing;
++    }
++    FlaggedDraw& entry = state.flagged_draws.emplace_back();
++    entry.serial = ++state.draw_serial;
++    entry.frame = frame;
++    entry.draw_index = context.draw_index;
++    entry.compute = context.draw_compute;
++    entry.stage_hashes = context.stage_hashes;
++    context.draw_flag_serial = entry.serial;
++    state.flagged_current.fetch_add(1, std::memory_order_relaxed);
++    state.flagged_total.fetch_add(1, std::memory_order_relaxed);
++    while (state.flagged_draws.size() > MaxFlaggedDraws) {
++        state.flagged_draws.pop_front();
++    }
++    return state.flagged_draws.back();
++}
++
++void AttributeToDraw(State& state, ThreadContext& context, Issue& issue, u32 frame) {
++    for (u32 i = 0; i < context.draw_issue_count; ++i) {
++        if (context.draw_issue_ids[i] == issue.id) {
++            return;
++        }
++    }
++    if (context.draw_issue_count < context.draw_issue_ids.size()) {
++        context.draw_issue_ids[context.draw_issue_count++] = issue.id;
++    }
++    ++issue.affected_draws;
++    FlaggedDraw& entry = EnsureDrawEntry(state, context, frame);
++    ++entry.total_issues;
++    if (entry.issue_count < MaxDrawIssues) {
++        entry.issue_ids[entry.issue_count++] = issue.id;
++    }
++}
++
++struct TouchResult {
++    u64 id;
++    bool wants_message;
++};
++
++TouchResult Touch(Severity severity, Category category, Source source, std::string_view file,
++                  int line, std::string_view func, std::string_view key,
++                  std::string_view signature) {
++    State& state = GetState();
++    if (state.paused.load(std::memory_order_relaxed)) {
++        return {0, false};
++    }
++    const u32 frame = state.frame.load(std::memory_order_relaxed);
++    const u64 id = HashSite(file, line, key);
++    ThreadContext& context = thread_context;
++
++    std::scoped_lock lock{state.mutex};
++    ++state.total_reports;
++
++    const auto [it, inserted] = state.index.try_emplace(id, state.issues.size());
++    if (inserted) {
++        if (state.issues.size() >= MaxIssues) {
++            state.index.erase(it);
++            ++state.overflow;
++            return {id, false};
++        }
++        Issue& created = state.issues.emplace_back();
++        state.last_message_frame.push_back(frame);
++        created.id = id;
++        created.severity = severity;
++        created.category = category;
++        created.source = source;
++        created.muted = state.muted_ids.contains(id);
++        created.file = file;
++        created.line = line;
++        created.func = func;
++        created.signature = signature;
++        created.first_frame = frame;
++        if (severity == Severity::Error && !created.muted) {
++            ++state.error_serial;
++        }
++    }
++
++    const size_t slot = it->second;
++    Issue& issue = state.issues[slot];
++    if (source == Source::Detector) {
++        issue.source = Source::Detector;
++    }
++    if (severity > issue.severity) {
++        issue.severity = severity;
++        if (severity == Severity::Error && !issue.muted) {
++            ++state.error_serial;
++        }
++    }
++    ++issue.count;
++    if (inserted || issue.last_frame != frame) {
++        ++issue.frames_seen;
++    }
++    issue.last_frame = frame;
++    issue.draw_index = context.draw_active ? context.draw_index : 0;
++    issue.stage_hashes = context.draw_active ? context.stage_hashes : std::array<u64, StageSlots>{};
++
++    issue.scope_count = 0;
++    const u32 tracked = std::min(context.depth, MaxTrackedScopes);
++    for (u32 i = tracked; i > 0 && issue.scope_count < MaxScopeDepth; --i) {
++        issue.scopes[issue.scope_count++] = *context.scopes[i - 1];
++    }
++
++    if (severity != Severity::Notice && !issue.muted) {
++        if (context.draw_active) {
++            AttributeToDraw(state, context, issue, frame);
++        }
++        const bool known_shader = state.flagged_shaders.contains(context.compiling_shader);
++        if (context.compiling_shader != 0 && category != Category::Validation &&
++            (known_shader || state.flagged_shaders.size() < MaxFlaggedShaders)) {
++            auto& ids = state.flagged_shaders[context.compiling_shader];
++            if (ids.size() < MaxIssuesPerShader && std::ranges::find(ids, id) == ids.end()) {
++                ids.push_back(id);
++            }
++            state.has_flagged_shaders.store(true, std::memory_order_relaxed);
++        }
++    }
++
++    const bool wants_message =
++        inserted || issue.count <= FullDetailOccurrences || state.last_message_frame[slot] != frame;
++    if (wants_message) {
++        state.last_message_frame[slot] = frame;
++    }
++    return {id, wants_message};
++}
++
++void StoreMessage(u64 id, std::string message, std::string thread) {
++    if (message.size() > MaxMessageLength) {
++        message.resize(MaxMessageLength);
++        message += "...";
++    }
++    State& state = GetState();
++    std::scoped_lock lock{state.mutex};
++    const auto it = state.index.find(id);
++    if (it == state.index.end()) {
++        return;
++    }
++    Issue& issue = state.issues[it->second];
++    auto& recent = issue.recent_messages;
++    if (std::ranges::find(recent, message) == recent.end()) {
++        if (recent.size() >= MaxRecentMessages) {
++            recent.erase(recent.begin());
++        }
++        recent.push_back(message);
++    }
++    issue.message = std::move(message);
++    issue.thread = std::move(thread);
++}
++
++bool IsGraphicsSource(std::string_view file) {
++    return file.find("video_core") != std::string_view::npos ||
++           file.find("shader_recompiler") != std::string_view::npos;
++}
++
++bool ClassifyLogClass(Common::Log::Class log_class, Category& category) {
++    using Class = Common::Log::Class;
++    switch (log_class) {
++    case Class::Render_Recompiler:
++        category = Category::Shader;
++        return true;
++    case Class::Render:
++    case Class::Render_Vulkan:
++        category = Category::Renderer;
++        return true;
++    case Class::Lib_GnmDriver:
++        category = Category::Gnm;
++        return true;
++    case Class::Lib_VideoOut:
++        category = Category::Present;
++        return true;
++    default:
++        return false;
++    }
++}
++
++void OnLogMessage(Common::Log::Class log_class, Common::Log::Level level, std::string_view file,
++                  int line, std::string_view func, std::string_view message) {
++    using Level = Common::Log::Level;
++    State& state = GetState();
++    if (level < Level::Warning || level == Level::Off ||
++        !state.capture_logs.load(std::memory_order_relaxed) ||
++        thread_context.log_suppression != 0) {
++        return;
++    }
++    Category category{};
++    if (!ClassifyLogClass(log_class, category)) {
++        if (level != Level::Critical || !IsGraphicsSource(file)) {
++            return;
++        }
++        category = Category::Renderer;
++    }
++    Severity severity = level == Level::Warning ? Severity::Warning : Severity::Error;
++    const bool is_driver_log = log_class == Common::Log::Class::Lib_GnmDriver ||
++                               log_class == Common::Log::Class::Lib_VideoOut;
++    if (is_driver_log && message.find("STUBBED") != std::string_view::npos) {
++        severity = Severity::Notice;
++    }
++    const auto touched = Touch(severity, category, Source::Log, file, line, func, {}, {});
++    if (touched.wants_message) {
++        StoreMessage(touched.id, std::string{message}, Common::GetCurrentThreadName());
++    }
++}
++
++struct LogObserverRegistration {
++    LogObserverRegistration() {
++        Common::Log::SetMessageObserver(&OnLogMessage);
++    }
++};
++
++const LogObserverRegistration log_observer_registration;
++
++} // Anonymous namespace
++
++void VReport(Severity severity, Category category, SourceLoc origin, std::string_view key,
++             fmt::string_view format, fmt::format_args args) {
++    const auto touched = Touch(severity, category, Source::Detector, origin.file, origin.line,
++                               origin.func, key, origin.signature ? origin.signature : "");
++    if (touched.wants_message) {
++        StoreMessage(touched.id, fmt::vformat(format, args), Common::GetCurrentThreadName());
++    }
++}
++
++void ReportValidation(Severity severity, SourceLoc fallback_origin, std::string_view message_id,
++                      std::string_view message) {
++    if (!GetState().capture_logs.load(std::memory_order_relaxed)) {
++        return;
++    }
++    const ThreadContext& context = thread_context;
++    SourceLoc origin = fallback_origin;
++    if (context.depth != 0) {
++        origin = *context.scopes[std::min(context.depth, MaxTrackedScopes) - 1];
++    }
++    const auto touched = Touch(severity, Category::Validation, Source::Log, origin.file,
++                               origin.line, origin.func, message_id, {});
++    if (touched.wants_message) {
++        StoreMessage(touched.id, fmt::format("{}: {}", message_id, message),
++                     Common::GetCurrentThreadName());
++    }
++}
++
++void PushScope(const SourceLoc* loc) noexcept {
++    ThreadContext& context = thread_context;
++    if (context.depth < MaxTrackedScopes) {
++        context.scopes[context.depth] = loc;
++    }
++    ++context.depth;
++}
++
++void PopScope() noexcept {
++    ThreadContext& context = thread_context;
++    if (context.depth != 0 && --context.depth == 0) {
++        context.draw_active = false;
++        context.draw_flag_serial = 0;
++        context.draw_issue_count = 0;
++        context.stage_hashes.fill(0);
++    }
++}
++
++void BeginDraw(bool compute) {
++    State& state = GetState();
++    ThreadContext& context = thread_context;
++    const u32 frame = state.frame.load(std::memory_order_relaxed);
++    if (context.draw_frame != frame) {
++        context.draw_frame = frame;
++        context.draw_index = 0;
++    }
++    ++context.draw_index;
++    context.draw_active = true;
++    context.draw_compute = compute;
++    context.draw_flag_serial = 0;
++    context.draw_issue_count = 0;
++    context.stage_hashes.fill(0);
++    state.draws_current.fetch_add(1, std::memory_order_relaxed);
++}
++
++void NoteStage(u32 stage_index, u64 hash) {
++    if (stage_index >= StageSlots) {
++        return;
++    }
++    State& state = GetState();
++    ThreadContext& context = thread_context;
++    context.stage_hashes[stage_index] = hash;
++
++    const bool has_entry = context.draw_flag_serial != 0;
++    const bool check_shader = hash != 0 && context.draw_active &&
++                              state.has_flagged_shaders.load(std::memory_order_relaxed);
++    if (!has_entry && !check_shader) {
++        return;
++    }
++    std::scoped_lock lock{state.mutex};
++    if (check_shader) {
++        const auto shader = state.flagged_shaders.find(hash);
++        if (shader != state.flagged_shaders.end()) {
++            const u32 frame = state.frame.load(std::memory_order_relaxed);
++            for (const u64 id : shader->second) {
++                const auto issue_it = state.index.find(id);
++                if (issue_it == state.index.end()) {
++                    continue;
++                }
++                Issue& issue = state.issues[issue_it->second];
++                if (!issue.muted) {
++                    AttributeToDraw(state, context, issue, frame);
++                }
++            }
++        }
++    }
++    if (FlaggedDraw* entry = FindDrawEntry(state, context.draw_flag_serial)) {
++        entry->stage_hashes = context.stage_hashes;
++    }
++}
++
++void CountDroppedDraw() {
++    State& state = GetState();
++    state.dropped_draws_current.fetch_add(1, std::memory_order_relaxed);
++    state.dropped_draws_total.fetch_add(1, std::memory_order_relaxed);
++}
++
++void OnFrameFlip(u32 frame) {
++    State& state = GetState();
++    state.frame.store(frame, std::memory_order_relaxed);
++    state.dropped_draws_last.store(
++        state.dropped_draws_current.exchange(0, std::memory_order_relaxed),
++        std::memory_order_relaxed);
++    state.draws_last.store(state.draws_current.exchange(0, std::memory_order_relaxed),
++                           std::memory_order_relaxed);
++    state.flagged_last.store(state.flagged_current.exchange(0, std::memory_order_relaxed),
++                             std::memory_order_relaxed);
++}
++
++ScopedShaderCompile::ScopedShaderCompile(u64 shader_hash) noexcept
++    : previous{thread_context.compiling_shader} {
++    thread_context.compiling_shader = shader_hash;
++}
++
++ScopedShaderCompile::~ScopedShaderCompile() {
++    thread_context.compiling_shader = previous;
++}
++
++ScopedLogSuppression::ScopedLogSuppression() noexcept {
++    ++thread_context.log_suppression;
++}
++
++ScopedLogSuppression::~ScopedLogSuppression() {
++    --thread_context.log_suppression;
++}
++
++Summary GetSummary() {
++    State& state = GetState();
++    Summary summary;
++    summary.frame = state.frame.load(std::memory_order_relaxed);
++    summary.draws_last_frame = state.draws_last.load(std::memory_order_relaxed);
++    summary.flagged_draws_last_frame = state.flagged_last.load(std::memory_order_relaxed);
++    summary.flagged_draws_total = state.flagged_total.load(std::memory_order_relaxed);
++    summary.dropped_draws_last_frame = state.dropped_draws_last.load(std::memory_order_relaxed);
++    summary.dropped_draws_total = state.dropped_draws_total.load(std::memory_order_relaxed);
++    summary.paused = state.paused.load(std::memory_order_relaxed);
++
++    std::scoped_lock lock{state.mutex};
++    summary.overflow = state.overflow;
++    summary.error_serial = state.error_serial;
++    summary.total_reports = state.total_reports;
++    for (const Issue& issue : state.issues) {
++        if (issue.muted) {
++            ++summary.muted;
++            continue;
++        }
++        const bool live =
++            summary.frame - std::min(summary.frame, issue.last_frame) <= LiveWindowFrames;
++        switch (issue.severity) {
++        case Severity::Error:
++            ++summary.errors;
++            summary.live_errors += live;
++            break;
++        case Severity::Warning:
++            ++summary.warnings;
++            summary.live_warnings += live;
++            break;
++        case Severity::Notice:
++            ++summary.notices;
++            break;
++        }
++    }
++    return summary;
++}
++
++std::vector<Issue> Snapshot() {
++    State& state = GetState();
++    std::scoped_lock lock{state.mutex};
++    return state.issues;
++}
++
++std::vector<FlaggedDraw> SnapshotDraws() {
++    State& state = GetState();
++    std::scoped_lock lock{state.mutex};
++    return {state.flagged_draws.begin(), state.flagged_draws.end()};
++}
++
++void Clear() {
++    State& state = GetState();
++    std::scoped_lock lock{state.mutex};
++    state.issues.clear();
++    state.last_message_frame.clear();
++    state.index.clear();
++    state.flagged_draws.clear();
++    state.flagged_shaders.clear();
++    state.has_flagged_shaders.store(false, std::memory_order_relaxed);
++    state.overflow = 0;
++    state.total_reports = 0;
++    state.draws_current.store(0, std::memory_order_relaxed);
++    state.draws_last.store(0, std::memory_order_relaxed);
++    state.flagged_current.store(0, std::memory_order_relaxed);
++    state.flagged_last.store(0, std::memory_order_relaxed);
++    state.flagged_total.store(0, std::memory_order_relaxed);
++    state.dropped_draws_current.store(0, std::memory_order_relaxed);
++    state.dropped_draws_last.store(0, std::memory_order_relaxed);
++    state.dropped_draws_total.store(0, std::memory_order_relaxed);
++}
++
++void SetMuted(u64 id, bool muted) {
++    State& state = GetState();
++    std::scoped_lock lock{state.mutex};
++    if (muted) {
++        state.muted_ids.insert(id);
++    } else {
++        state.muted_ids.erase(id);
++    }
++    if (const auto it = state.index.find(id); it != state.index.end()) {
++        state.issues[it->second].muted = muted;
++    }
++}
++
++void SetPaused(bool paused) {
++    GetState().paused.store(paused, std::memory_order_relaxed);
++}
++
++void SetCaptureLogs(bool capture) {
++    GetState().capture_logs.store(capture, std::memory_order_relaxed);
++}
++
++} // namespace GfxDebug
+diff --git a/src/video_core/gfx_issue_tracker.h b/src/video_core/gfx_issue_tracker.h
+new file mode 100644
+index 0000000..b0c4fce
+--- /dev/null
++++ b/src/video_core/gfx_issue_tracker.h
+@@ -0,0 +1,196 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <string>
++#include <string_view>
++#include <vector>
++#include <fmt/base.h>
++
++#include "common/types.h"
++
++namespace GfxDebug {
++
++enum class Severity : u8 {
++    Notice,
++    Warning,
++    Error,
++};
++
++enum class Category : u8 {
++    DrawDropped,
++    IncorrectDraw,
++    Shader,
++    Pipeline,
++    Texture,
++    RenderTarget,
++    Buffer,
++    Validation,
++    Renderer,
++    Gnm,
++    Present,
++    Count,
++};
++
++enum class Source : u8 {
++    Detector,
++    Log,
++};
++
++struct SourceLoc {
++    const char* file;
++    int line;
++    const char* func;
++    const char* signature = nullptr;
++};
++
++constexpr u32 MaxScopeDepth = 6;
++constexpr u32 StageSlots = 6;
++constexpr u32 MaxDrawIssues = 6;
++constexpr u32 LiveWindowFrames = 120;
++
++struct Issue {
++    u64 id{};
++    Severity severity{};
++    Category category{};
++    Source source{};
++    bool muted{};
++    std::string file;
++    int line{};
++    std::string func;
++    std::string signature;
++    std::string message;
++    std::vector<std::string> recent_messages;
++    std::string thread;
++    u64 count{};
++    u64 affected_draws{};
++    u32 first_frame{};
++    u32 last_frame{};
++    u32 frames_seen{};
++    u32 draw_index{};
++    std::array<u64, StageSlots> stage_hashes{};
++    std::array<SourceLoc, MaxScopeDepth> scopes{};
++    u32 scope_count{};
++};
++
++struct FlaggedDraw {
++    u64 serial{};
++    u32 frame{};
++    u32 draw_index{};
++    bool compute{};
++    std::array<u64, StageSlots> stage_hashes{};
++    std::array<u64, MaxDrawIssues> issue_ids{};
++    u32 issue_count{};
++    u32 total_issues{};
++};
++
++struct Summary {
++    u32 frame{};
++    u32 errors{};
++    u32 warnings{};
++    u32 notices{};
++    u32 live_errors{};
++    u32 live_warnings{};
++    u32 muted{};
++    u32 overflow{};
++    u32 error_serial{};
++    u32 draws_last_frame{};
++    u32 flagged_draws_last_frame{};
++    u64 flagged_draws_total{};
++    u32 dropped_draws_last_frame{};
++    u64 dropped_draws_total{};
++    u64 total_reports{};
++    bool paused{};
++};
++
++void VReport(Severity severity, Category category, SourceLoc origin, std::string_view key,
++             fmt::string_view format, fmt::format_args args);
++
++template <typename... Args>
++void Report(Severity severity, Category category, SourceLoc origin,
++            fmt::format_string<Args...> format, Args&&... args) {
++    VReport(severity, category, origin, {}, format, fmt::make_format_args(args...));
++}
++
++template <typename... Args>
++void ReportKeyed(Severity severity, Category category, SourceLoc origin, std::string_view key,
++                 fmt::format_string<Args...> format, Args&&... args) {
++    VReport(severity, category, origin, key, format, fmt::make_format_args(args...));
++}
++
++void ReportValidation(Severity severity, SourceLoc fallback_origin, std::string_view message_id,
++                      std::string_view message);
++
++void PushScope(const SourceLoc* loc) noexcept;
++void PopScope() noexcept;
++
++void BeginDraw(bool compute = false);
++void NoteStage(u32 stage_index, u64 hash);
++void CountDroppedDraw();
++void OnFrameFlip(u32 frame);
++
++class ScopedLocation {
++public:
++    explicit ScopedLocation(const SourceLoc& loc) noexcept {
++        PushScope(&loc);
++    }
++    ~ScopedLocation() {
++        PopScope();
++    }
++    ScopedLocation(const ScopedLocation&) = delete;
++    ScopedLocation& operator=(const ScopedLocation&) = delete;
++};
++
++class ScopedShaderCompile {
++public:
++    explicit ScopedShaderCompile(u64 shader_hash) noexcept;
++    ~ScopedShaderCompile();
++    ScopedShaderCompile(const ScopedShaderCompile&) = delete;
++    ScopedShaderCompile& operator=(const ScopedShaderCompile&) = delete;
++
++private:
++    u64 previous;
++};
++
++class ScopedLogSuppression {
++public:
++    ScopedLogSuppression() noexcept;
++    ~ScopedLogSuppression();
++    ScopedLogSuppression(const ScopedLogSuppression&) = delete;
++    ScopedLogSuppression& operator=(const ScopedLogSuppression&) = delete;
++};
++
++Summary GetSummary();
++std::vector<Issue> Snapshot();
++std::vector<FlaggedDraw> SnapshotDraws();
++void Clear();
++void SetMuted(u64 id, bool muted);
++void SetPaused(bool paused);
++void SetCaptureLogs(bool capture);
++
++} // namespace GfxDebug
++
++#define GFX_CONCAT_IMPL(a, b) a##b
++#define GFX_CONCAT(a, b) GFX_CONCAT_IMPL(a, b)
++
++#define GFX_ISSUE(severity, category, ...)                                                         \
++    GfxDebug::Report(GfxDebug::Severity::severity, GfxDebug::Category::category,                   \
++                     GfxDebug::SourceLoc{__FILE__, __LINE__, __func__,                             \
++                                         "GFX_ISSUE(" #severity ", " #category ", " #__VA_ARGS__   \
++                                         ")"},                                                     \
++                     __VA_ARGS__)
++
++#define GFX_ISSUE_KEYED(severity, category, key, ...)                                              \
++    GfxDebug::ReportKeyed(GfxDebug::Severity::severity, GfxDebug::Category::category,              \
++                          GfxDebug::SourceLoc{__FILE__, __LINE__, __func__,                        \
++                                              "GFX_ISSUE_KEYED(" #severity ", " #category          \
++                                              ", " #key ", " #__VA_ARGS__ ")"},                    \
++                          key, __VA_ARGS__)
++
++#define GFX_SCOPE()                                                                                \
++    static constexpr GfxDebug::SourceLoc GFX_CONCAT(gfx_scope_loc_, __LINE__){                     \
++        __FILE__, __LINE__, __func__, "GFX_SCOPE"};                                                \
++    const GfxDebug::ScopedLocation GFX_CONCAT(gfx_scope_,                                          \
++                                              __LINE__)(GFX_CONCAT(gfx_scope_loc_, __LINE__))
+diff --git a/src/video_core/renderer_vulkan/liverpool_to_vk.cpp b/src/video_core/renderer_vulkan/liverpool_to_vk.cpp
+index 2613fbd..d6be9c3 100644
+--- a/src/video_core/renderer_vulkan/liverpool_to_vk.cpp
++++ b/src/video_core/renderer_vulkan/liverpool_to_vk.cpp
+@@ -4,6 +4,7 @@
+ #include "common/assert.h"
+ #include "common/number_utils.h"
+ #include "video_core/amdgpu/pixel_format.h"
++#include "video_core/gfx_issue_tracker.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ 
+ #include <magic_enum/magic_enum.hpp>
+@@ -38,6 +39,9 @@ vk::StencilOp StencilOp(AmdGpu::StencilFunc op) {
+     case AmdGpu::StencilFunc::Ones:
+         LOG_WARNING(Render_Vulkan, "Unsupported stencil op {}, using Replace.",
+                     static_cast<u32>(op));
++        GFX_ISSUE(Warning, IncorrectDraw,
++                  "Stencil op Ones (set every bit) has no Vulkan equivalent, so Replace is used. "
++                  "Stencil values written by this draw differ from the console.");
+         return vk::StencilOp::eReplace;
+     case AmdGpu::StencilFunc::And:
+     case AmdGpu::StencilFunc::Or:
+@@ -48,6 +52,10 @@ vk::StencilOp StencilOp(AmdGpu::StencilFunc op) {
+         // Bitwise stencil operations have no Vulkan equivalent; eKeep is the safest fallback.
+         LOG_WARNING(Render_Vulkan, "Unsupported bitwise stencil op {}, using Keep.",
+                     static_cast<u32>(op));
++        GFX_ISSUE(Warning, IncorrectDraw,
++                  "Bitwise stencil op {} has no Vulkan equivalent, so Keep is used. The stencil "
++                  "buffer is left unmodified where the console would have changed it.",
++                  magic_enum::enum_name(op));
+         return vk::StencilOp::eKeep;
+     default:
+         UNREACHABLE();
+@@ -123,6 +131,9 @@ vk::PrimitiveTopology PrimitiveType(AmdGpu::PrimitiveType type) {
+         return vk::PrimitiveTopology::eTriangleStrip;
+     case AmdGpu::PrimitiveType::QuadStrip:
+         LOG_WARNING(Render_Vulkan, "Unimplemented primitive type, using TriangleStrip.");
++        GFX_ISSUE(Warning, IncorrectDraw,
++                  "Primitive type QuadStrip is not implemented and is drawn as a TriangleStrip, "
++                  "so the geometry is connected wrongly.");
+         return vk::PrimitiveTopology::eTriangleStrip;
+     case AmdGpu::PrimitiveType::AdjLineList:
+         return vk::PrimitiveTopology::eLineListWithAdjacency;
+@@ -300,6 +311,9 @@ vk::LogicOp LogicOp(AmdGpu::ColorControl::LogicOp logic_op) {
+     case LogicOp::BrushXor:
+         LOG_WARNING(Render_Vulkan, "Unimplemented logic op {:#x}, using closest equivalent",
+                     u32(logic_op));
++        GFX_ISSUE(Warning, IncorrectDraw,
++                  "Logic op BrushXor is not implemented and plain Xor is used, so the framebuffer "
++                  "logic op produces different colors than the console.");
+         [[fallthrough]];
+     case LogicOp::Xor:
+         return vk::LogicOp::eXor;
+@@ -339,12 +353,19 @@ vk::SamplerAddressMode ClampMode(AmdGpu::ClampMode mode) {
+     case AmdGpu::ClampMode::MirrorOnceBorder:
+         LOG_WARNING(Render_Vulkan, "Unimplemented clamp mode {}, using closest equivalent.",
+                     static_cast<u32>(mode));
++        GFX_ISSUE(Warning, IncorrectDraw,
++                  "Sampler clamp mode {} is not implemented and MirrorClampToEdge is used, so "
++                  "texture borders are sampled differently than on the console.",
++                  magic_enum::enum_name(mode));
+         [[fallthrough]];
+     case AmdGpu::ClampMode::MirrorOnceLastTexel:
+         return vk::SamplerAddressMode::eMirrorClampToEdge;
+     case AmdGpu::ClampMode::ClampHalfBorder:
+         LOG_WARNING(Render_Vulkan, "Unimplemented clamp mode {}, using closest equivalent.",
+                     static_cast<u32>(mode));
++        GFX_ISSUE(Warning, IncorrectDraw,
++                  "Sampler clamp mode ClampHalfBorder is not implemented and ClampToBorder is "
++                  "used, so texture borders are sampled differently than on the console.");
+         [[fallthrough]];
+     case AmdGpu::ClampMode::ClampBorder:
+         return vk::SamplerAddressMode::eClampToBorder;
+@@ -1151,6 +1172,10 @@ vk::ClearValue ColorBufferClearValue(const AmdGpu::ColorBuffer& color_buffer) {
+         break;
+     default:
+         LOG_ERROR(Render_Vulkan, "Unsupported color buffer format: {}", format);
++        GFX_ISSUE(Error, IncorrectDraw,
++                  "Color buffer format {} has no clear-value conversion, so the clear color "
++                  "is never set and this buffer clears to the wrong color.",
++                  format);
+         break;
+     }
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 94eab1a..fd0e787 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -8,6 +8,7 @@
+ #include "common/assert.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
++#include "video_core/gfx_issue_tracker.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+@@ -382,6 +383,10 @@ GraphicsPipeline::GraphicsPipeline(
+             LOG_WARNING(
+                 Render_Vulkan,
+                 "Unimplemented use of min/max blend op with blend factor not equal to one.");
++            GFX_ISSUE(Warning, IncorrectDraw,
++                      "Min/max blend op is used with a blend factor other than One. The console "
++                      "scales both operands by the factors first, Vulkan ignores them, so the "
++                      "blended colors differ. Applies to every draw using this pipeline.");
+         }
+     }
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 98a901c..9b839ec 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -15,6 +15,7 @@
+ #include "shader_recompiler/runtime_info.h"
+ #include "video_core/amdgpu/liverpool.h"
+ #include "video_core/cache_storage.h"
++#include "video_core/gfx_issue_tracker.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
+@@ -380,8 +381,13 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+ PipelineCache::~PipelineCache() = default;
+ 
+ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
++    GFX_SCOPE();
++    GfxDebug::BeginDraw();
+     draw_indirect_params = params;
+     if (!RefreshGraphicsKey()) {
++        GFX_ISSUE(Error, DrawDropped,
++                  "Draw dropped: no graphics pipeline could be built for stage mask {:#x}",
++                  static_cast<u32>(liverpool->regs.stage_enable.raw));
+         return nullptr;
+     }
+     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
+@@ -410,7 +416,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
+ }
+ 
+ const ComputePipeline* PipelineCache::GetComputePipeline() {
++    GFX_SCOPE();
++    GfxDebug::BeginDraw(true);
+     if (!RefreshComputeKey()) {
++        GFX_ISSUE(Error, DrawDropped, "Dispatch dropped: no compute pipeline could be built");
+         return nullptr;
+     }
+     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
+@@ -532,6 +541,12 @@ bool PipelineCache::RefreshGraphicsKey() {
+         const bool depth_mismatch = db_enabled && color_samples != key.depth_samples;
+         if (!all_color_samples_same && !instance.IsMixedAnySamplesSupported() ||
+             all_color_samples_same && depth_mismatch && !instance.IsMixedDepthSamplesSupported()) {
++            GFX_ISSUE(Warning, IncorrectDraw,
++                      "The render targets use sample counts this GPU cannot combine (last color "
++                      "target {}, depth target {}), so every target is forced to {} sample(s). "
++                      "Multisampled edges and resolves come out wrong.",
++                      static_cast<u32>(color_samples), static_cast<u32>(key.depth_samples),
++                      static_cast<u32>(key.depth_samples));
+             key.color_samples.fill(key.depth_samples);
+             key.num_samples = key.depth_samples;
+         }
+@@ -565,9 +580,21 @@ bool PipelineCache::RefreshGraphicsStages() {
+         const auto params = AmdGpu::GetParams(*pgm);
+         std::tie(infos[stage_out_idx], modules[stage_out_idx], key.stage_hashes[stage_out_idx]) =
+             GetProgram(stage_in, stage_out, params, binding);
++        GfxDebug::NoteStage(stage_out_idx, key.stage_hashes[stage_out_idx]);
+         return true;
+     };
+ 
++    const auto require_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
++        if (bind_stage(stage_in, stage_out)) {
++            return true;
++        }
++        GFX_ISSUE(Error, DrawDropped,
++                  "Draw dropped: required {} stage is disabled or has no shader bound "
++                  "(stage mask {:#x})",
++                  stage_in, static_cast<u32>(regs.stage_enable.raw));
++        return false;
++    };
++
+     infos.fill(nullptr);
+     modules.fill(nullptr);
+ 
+@@ -587,29 +614,35 @@ bool PipelineCache::RefreshGraphicsStages() {
+             LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
+             return false;
+         }
+-        if (!bind_stage(HwStage::Export, SwStage::Vertex)) {
++        if (!require_stage(HwStage::Export, SwStage::Vertex)) {
+             return false;
+         }
+-        if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
++        if (!require_stage(HwStage::Geometry, SwStage::Geometry)) {
+             return false;
+         }
+         break;
+     case AmdGpu::ShaderStageEnable::VgtStages::LsHs:
+         if (!instance.IsTessellationSupported()) {
++            GFX_ISSUE(Error, DrawDropped,
++                      "Draw dropped: tessellation (LS/HS) pipelines need tessellation shader "
++                      "support, which this GPU or driver lacks");
+             return false;
+         }
+-        if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
++        if (!require_stage(HwStage::Hull, SwStage::TessellationControl)) {
+             return false;
+         }
+-        if (!bind_stage(HwStage::Vertex, SwStage::TessellationEval)) {
++        if (!require_stage(HwStage::Vertex, SwStage::TessellationEval)) {
+             return false;
+         }
+-        if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
++        if (!require_stage(HwStage::Local, SwStage::Vertex)) {
+             return false;
+         }
+         break;
+     case AmdGpu::ShaderStageEnable::VgtStages::LsHsEsGs:
+         if (!instance.IsTessellationSupported()) {
++            GFX_ISSUE(Error, DrawDropped,
++                      "Draw dropped: tessellation (LS/HS) pipelines need tessellation shader "
++                      "support, which this GPU or driver lacks");
+             return false;
+         }
+         if (!instance.IsGeometryStageSupported()) {
+@@ -620,16 +653,16 @@ bool PipelineCache::RefreshGraphicsStages() {
+             LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
+             return false;
+         }
+-        if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
++        if (!require_stage(HwStage::Hull, SwStage::TessellationControl)) {
+             return false;
+         }
+-        if (!bind_stage(HwStage::Export, SwStage::TessellationEval)) {
++        if (!require_stage(HwStage::Export, SwStage::TessellationEval)) {
+             return false;
+         }
+-        if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
++        if (!require_stage(HwStage::Local, SwStage::Vertex)) {
+             return false;
+         }
+-        if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
++        if (!require_stage(HwStage::Geometry, SwStage::Geometry)) {
+             return false;
+         }
+         break;
+@@ -665,12 +698,15 @@ bool PipelineCache::RefreshComputeKey() {
+     const auto cs_params = AmdGpu::GetParams(cs_pgm);
+     std::tie(infos[0], modules[0], compute_key.value) =
+         GetProgram(HwStage::Compute, SwStage::Compute, cs_params, binding);
++    GfxDebug::NoteStage(static_cast<u32>(SwStage::Compute), compute_key.value);
+     return true;
+ }
+ 
+ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
+                                               const std::span<const u32>& code, size_t perm_idx,
+                                               Shader::Backend::Bindings& binding) {
++    GFX_SCOPE();
++    const GfxDebug::ScopedShaderCompile compiling_shader{HashCombine(info.pgm_hash, perm_idx)};
+     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
+              perm_idx != 0 ? "(permutation)" : "");
+     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
+diff --git a/src/video_core/renderer_vulkan/vk_platform.cpp b/src/video_core/renderer_vulkan/vk_platform.cpp
+index 864a7ca..7fd3ce3 100644
+--- a/src/video_core/renderer_vulkan/vk_platform.cpp
++++ b/src/video_core/renderer_vulkan/vk_platform.cpp
+@@ -21,6 +21,7 @@
+ #include "common/path_util.h"
+ #include "core/emulator_settings.h"
+ #include "sdl_window.h"
++#include "video_core/gfx_issue_tracker.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+ 
+ #ifdef __APPLE__
+@@ -52,9 +53,22 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL DebugUtilsCallback(
+         level = Common::Log::Level::Info;
+     }
+ 
+-    LOG_GENERIC(Render_Vulkan, level, "{}: {}",
+-                callback_data->pMessageIdName ? callback_data->pMessageIdName : "<null>",
+-                callback_data->pMessage ? callback_data->pMessage : "<null>");
++    const char* const message_id =
++        callback_data->pMessageIdName ? callback_data->pMessageIdName : "<null>";
++    const char* const message = callback_data->pMessage ? callback_data->pMessage : "<null>";
++
++    if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eError) {
++        GfxDebug::ReportValidation(GfxDebug::Severity::Error, {__FILE__, __LINE__, __func__},
++                                   message_id, message);
++    } else if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning) {
++        const bool is_performance = bool(type & vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance);
++        GfxDebug::ReportValidation(is_performance ? GfxDebug::Severity::Notice
++                                                  : GfxDebug::Severity::Warning,
++                                   {__FILE__, __LINE__, __func__}, message_id, message);
++    }
++
++    const GfxDebug::ScopedLogSuppression already_reported;
++    LOG_GENERIC(Render_Vulkan, level, "{}: {}", message_id, message);
+ 
+     return VK_FALSE;
+ }
+diff --git a/src/video_core/renderer_vulkan/vk_presenter.cpp b/src/video_core/renderer_vulkan/vk_presenter.cpp
+index daec351..c161007 100644
+--- a/src/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/src/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -18,6 +18,7 @@
+ #include "imgui/shadnet_notifications_layer.h"
+ #include "sdl_window.h"
+ #include "video_core/buffer_cache/buffer.h"
++#include "video_core/gfx_issue_tracker.h"
+ #include "video_core/renderdoc.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+ #include "video_core/renderer_vulkan/vk_presenter.h"
+@@ -1084,6 +1085,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
+     free_frame();
+     if (!is_reusing_frame && is_game_frame) {
+         DebugState.IncFlipFrameNum();
++        GfxDebug::OnFrameFlip(DebugState.GetFrameNum());
+     }
+ }
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 8eea895..17c7158 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -10,6 +10,7 @@
+ #include "video_core/amdgpu/liverpool.h"
+ #include "video_core/buffer_cache/buffer.h"
+ #include "video_core/buffer_cache/buffer_cache.h"
++#include "video_core/gfx_issue_tracker.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+@@ -68,6 +69,9 @@ bool Rasterizer::FilterDraw() {
+     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::FmaskDecompress) {
+         // TODO: check for a valid MRT1 to promote the draw to the resolve pass.
+         LOG_TRACE(Render_Vulkan, "FMask decompression pass skipped");
++        GFX_ISSUE(Notice, IncorrectDraw,
++                  "The FMask decompress pass is skipped (TODO in FilterDraw). Multisampled "
++                  "surfaces that depend on it may resolve incorrectly.");
+         ScopedMarkerInsert("FmaskDecompress");
+         EliminateFastClear();
+         return false;
+@@ -112,6 +116,10 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+     const auto& regs = liverpool->regs;
+     if (regs.color_control.degamma_enable) {
+         LOG_WARNING(Render_Vulkan, "Color buffers require gamma correction");
++        GFX_ISSUE(Warning, IncorrectDraw,
++                  "Color buffers require gamma correction (CB_COLOR_CONTROL.DEGAMMA_ENABLE), "
++                  "which is not implemented, so blended and output colors differ from the "
++                  "console.");
+     }
+ 
+     const bool skip_cb_binding =
+@@ -187,6 +195,7 @@ void Rasterizer::EliminateFastClear() {
+ 
+ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+     RENDERER_TRACE;
++    GFX_SCOPE();
+ 
+     FlushPeriodically();
+     scheduler.PopPendingOperations();
+@@ -198,6 +207,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+     const auto& regs = liverpool->regs;
+     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
+     if (!pipeline) {
++        GfxDebug::CountDroppedDraw();
+         return;
+     }
+ 
+@@ -243,6 +253,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
+                               u16 instance_sgpr_offset) {
+     RENDERER_TRACE;
++    GFX_SCOPE();
+ 
+     FlushPeriodically();
+     scheduler.PopPendingOperations();
+@@ -258,6 +269,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+     };
+     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
+     if (!pipeline) {
++        GfxDebug::CountDroppedDraw();
+         return;
+     }
+ 
+@@ -324,6 +336,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+ 
+ void Rasterizer::DispatchDirect() {
+     RENDERER_TRACE;
++    GFX_SCOPE();
+ 
+     FlushPeriodically();
+     scheduler.PopPendingOperations();
+@@ -331,6 +344,7 @@ void Rasterizer::DispatchDirect() {
+     const auto& cs_program = liverpool->GetCsRegs();
+     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+     if (!pipeline) {
++        GfxDebug::CountDroppedDraw();
+         return;
+     }
+ 
+@@ -360,6 +374,7 @@ void Rasterizer::DispatchDirect() {
+ 
+ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+     RENDERER_TRACE;
++    GFX_SCOPE();
+ 
+     FlushPeriodically();
+     scheduler.PopPendingOperations();
+@@ -367,6 +382,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+     const auto& cs_program = liverpool->GetCsRegs();
+     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+     if (!pipeline) {
++        GfxDebug::CountDroppedDraw();
+         return;
+     }
+ 
+@@ -429,6 +445,7 @@ void Rasterizer::OnFence() {
+ }
+ 
+ bool Rasterizer::BindResources(const Pipeline* pipeline) {
++    GFX_SCOPE();
+     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
+         IsComputeImageClear(pipeline)) {
+         return false;
+@@ -463,6 +480,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+ }
+ 
+ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
++    GFX_SCOPE();
+     const auto& regs = liverpool->regs;
+     VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
+     VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
+@@ -521,6 +539,17 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
+     // Map buffers for merged ranges
+     for (auto& range : ranges_merged) {
+         const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
++        if (size == 0) {
++            GFX_ISSUE(Warning, IncorrectDraw,
++                      "Vertex buffer at {:#x} ({} bytes declared) is not mapped in guest memory, "
++                      "so its attributes read as zero and the geometry collapses.",
++                      range.base_address, range.GetSize());
++        } else if (size < range.GetSize()) {
++            GFX_ISSUE(Notice, Buffer,
++                      "Vertex buffer at {:#x} declares {} bytes but only {} are mapped in guest "
++                      "memory. Vertices read past the mapped part come out as zero.",
++                      range.base_address, range.GetSize(), size);
++        }
+         std::tie(range.buffer, range.offset) = buffer_cache.ObtainBuffer(range.base_address, size);
+         needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
+         bound_buffers.emplace_back(range.buffer, range.offset, size,
+@@ -544,6 +573,10 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
+             host_offsets.push_back(host_buffer_info->offset + buffer.base_address -
+                                    host_buffer_info->base_address);
+         } else {
++            GFX_ISSUE(Notice, Buffer,
++                      "Vertex buffer binding {} is null or empty (address {:#x}, size {}), so "
++                      "its attributes read as zero.",
++                      host_buffers.size(), buffer.base_address, buffer.GetSize());
+             host_buffers.emplace_back(VK_NULL_HANDLE);
+             host_offsets.push_back(0);
+         }
+@@ -577,6 +610,20 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
+     const u64 requested_size = u64(num_indices) * index_size;
+     const u64 mapped_size =
+         base_address != 0 ? memory->ClampRangeSize(index_address, requested_size) : 0;
++    if (requested_size != 0) {
++        if (base_address == 0) {
++            GFX_ISSUE(Error, IncorrectDraw,
++                      "Indexed draw of {} indices has a null index buffer address, so every "
++                      "index reads as 0 and the geometry collapses onto one vertex.",
++                      num_indices);
++        } else if (!is_indirect && mapped_size < requested_size) {
++            GFX_ISSUE(Warning, IncorrectDraw,
++                      "Only {} of the {} index bytes this draw reads are mapped in guest memory "
++                      "(index buffer at {:#x}), so the missing indices read as 0 and the geometry "
++                      "is corrupted.",
++                      mapped_size, requested_size, index_address);
++        }
++    }
+     u32 index_buffer_size = static_cast<u32>(Common::AlignDown(mapped_size, index_size));
+     vk::Buffer index_buffer{};
+     u64 buffer_offset{};
+@@ -781,6 +828,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
+ 
+ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
+                              Shader::PushData& push_data) {
++    GFX_SCOPE();
+     const u64 alignment = instance.StorageMinAlignment();
+     for (const auto& desc : stage.buffers) {
+         const auto src_access =
+@@ -838,6 +886,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+         } else {
+             const auto vsharp = desc.GetSharp(stage);
+             if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
++                GFX_ISSUE(Notice, Buffer,
++                          "Shader {:#x} has a buffer bound with a null or empty V# (address "
++                          "{:#x}, size {}); reads from it return zero",
++                          stage.pgm_hash, vsharp.base_address, vsharp.GetSize());
+                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
+             } else {
+                 const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+@@ -883,6 +935,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+ }
+ 
+ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding) {
++    GFX_SCOPE();
+     const u32 first_image_idx = image_infos.size();
+     // To emulate storing to explicit mip levels, build a descriptor array with each mip level.
+     boost::container::small_vector<u32, 8> image_descriptor_array_sizes;
+@@ -893,6 +946,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+         const auto data_fmt = tsharp.GetDataFmt();
+         const auto num_fmt = tsharp.GetNumberFmt();
+         if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
++            GFX_ISSUE(Notice, Texture,
++                      "Shader {:#x} has an image bound with a null or invalid T# (address {:#x}, "
++                      "data format {}); the shader samples a dummy texture instead",
++                      stage.pgm_hash, tsharp.Address(), static_cast<u32>(data_fmt));
+             image_bindings[num_images++].image_id = {};
+             image_descriptor_array_sizes.push_back(1);
+             continue;
+@@ -1095,6 +1152,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+         if (image->binding.is_bound) {
+             ASSERT_MSG(!image->binding.force_general,
+                        "Having image both as storage and render target is unsupported");
++            if (!instance.IsAttachmentFeedbackLoopLayoutSupported()) {
++                GFX_ISSUE(Warning, IncorrectDraw,
++                          "This draw samples a render target that it also writes, and the GPU "
++                          "lacks VK_EXT_attachment_feedback_loop_layout, so the General layout is "
++                          "used. Reading a target while writing it gives undefined results.");
++            }
+             runtime.FlushBarriers();
+             needs_barrier |=
+                 runtime.Transit(image,
+@@ -1390,6 +1453,11 @@ void Rasterizer::UpdateViewportScissorState() const {
+         (regs.window_offset.window_x_offset != 0 || regs.window_offset.window_y_offset != 0)) {
+         LOG_ERROR(Render_Vulkan,
+                   "PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE support is not yet implemented.");
++        GFX_ISSUE(Warning, IncorrectDraw,
++                  "Window offset ({}, {}) (PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE) is not "
++                  "implemented and is ignored, so this draw lands shifted from where the console "
++                  "puts it.",
++                  regs.window_offset.window_x_offset, regs.window_offset.window_y_offset);
+     }
+ 
+     const auto& vp_ctl = regs.viewport_control;
+@@ -1418,6 +1486,13 @@ void Rasterizer::UpdateViewportScissorState() const {
+         }
+ 
+         if (!instance.IsDepthRangeUnrestrictedSupported()) {
++            if (viewport.minDepth < 0.f || viewport.maxDepth > 1.f) {
++                GFX_ISSUE(Warning, IncorrectDraw,
++                          "Viewport {} uses the depth range [{}, {}] outside [0, 1] and this GPU "
++                          "lacks unrestricted depth ranges, so it is clamped. Depth values differ "
++                          "from the console.",
++                          i, viewport.minDepth, viewport.maxDepth);
++            }
+             // Unrestricted depth range not supported by device. Restrict to valid range.
+             viewport.minDepth = std::max(viewport.minDepth, 0.f);
+             viewport.maxDepth = std::min(viewport.maxDepth, 1.f);
+@@ -1443,6 +1518,14 @@ void Rasterizer::UpdateViewportScissorState() const {
+             viewport.height = yscale * 2.0f;
+         }
+ 
++        if (!std::isfinite(viewport.x) || !std::isfinite(viewport.y) ||
++            !std::isfinite(viewport.width) || !std::isfinite(viewport.height) ||
++            !std::isfinite(viewport.minDepth) || !std::isfinite(viewport.maxDepth)) {
++            GFX_ISSUE(Error, IncorrectDraw,
++                      "Viewport {} contains a NaN or infinite value (x={}, y={}, width={}, "
++                      "height={}), so the draw is clipped or rasterized unpredictably.",
++                      i, viewport.x, viewport.y, viewport.width, viewport.height);
++        }
+         viewports.push_back(viewport);
+ 
+         auto vp_scsr = scsr;
+@@ -1463,6 +1546,17 @@ void Rasterizer::UpdateViewportScissorState() const {
+     }
+ 
+     if (viewports.empty()) {
++        if (!vp_ctl.xscale_enable) {
++            GFX_ISSUE(Warning, IncorrectDraw,
++                      "The viewport transform is disabled (the shader outputs screen-space "
++                      "positions) but the x scale register is unset, and the loop above skips "
++                      "zero-scale viewports. An empty 1x1 viewport is substituted, so every "
++                      "primitive of this draw is clipped away.");
++        } else {
++            GFX_ISSUE(Warning, IncorrectDraw,
++                      "No viewport has a non-zero x scale, so an empty 1x1 viewport is "
++                      "substituted and every primitive of this draw is clipped away.");
++        }
+         // Vulkan requires providing at least one viewport.
+         constexpr vk::Viewport empty_viewport = {
+             .x = -1.0f,

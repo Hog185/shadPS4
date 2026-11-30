@@ -18,6 +18,7 @@
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "widget/frame_dump.h"
 #include "widget/frame_graph.h"
+#include "widget/gfx_issues.h"
 #include "widget/gpu_memory.h"
 #include "widget/memory_map.h"
 #include "widget/module_list.h"
@@ -51,6 +52,7 @@ static Widget::MemoryMapViewer memory_map;
 static Widget::ShaderList shader_list;
 static Widget::ModuleList module_list;
 static Widget::GpuMemoryViewer gpu_memory;
+static Widget::GfxIssueViewer gfx_issues;
 
 // clang-format off
 static std::string help_text =
@@ -82,6 +84,8 @@ void L::DrawMenuBar() {
             MenuItem("Show frame info", nullptr, &frame_graph.is_open);
             MenuItem("Show loaded shaders", nullptr, &shader_list.open);
             MenuItem("Show GPU memory usage", nullptr, &gpu_memory.open);
+            MenuItem("Show graphics issues", "Ctrl+Shift+F1", &gfx_issues.open);
+            MenuItem("Show graphics health badge", "Ctrl+F1", &gfx_issues.show_badge);
             if (BeginMenu("Dump frames")) {
                 SliderInt("Count", &dump_frame_count, 1, 5);
                 if (MenuItem("Dump", "Ctrl+Alt+F9", nullptr, !DebugState.DumpingCurrentFrame())) {
@@ -210,6 +214,8 @@ void L::DrawAdvanced() {
                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         static char disassembler_cli_isa[512];
         static char disassembler_cli_spv[512];
+        static char source_editor_cli[512];
+        static char source_root[512];
         static bool frame_dump_render_on_collapse;
 
         if (just_opened_options) {
@@ -220,6 +226,10 @@ void L::DrawAdvanced() {
             s = Options.disassembler_cli_spv.copy(disassembler_cli_spv,
                                                   sizeof(disassembler_cli_spv) - 1);
             disassembler_cli_spv[s] = '\0';
+            s = Options.source_editor_cli.copy(source_editor_cli, sizeof(source_editor_cli) - 1);
+            source_editor_cli[s] = '\0';
+            s = Options.source_root.copy(source_root, sizeof(source_root) - 1);
+            source_root[s] = '\0';
             frame_dump_render_on_collapse = Options.frame_dump_render_on_collapse;
         }
 
@@ -232,6 +242,17 @@ void L::DrawAdvanced() {
         if (IsItemHovered()) {
             SetTooltip(R"(Command to disassemble shaders. Example: spirv-cross -V "{src}")");
         }
+        InputText("Source editor command: ", source_editor_cli, sizeof(source_editor_cli));
+        if (IsItemHovered()) {
+            SetTooltip(R"(Command used by the graphics issues list to open a source line.
+Placeholders: {file} and {line}. Example: code -g "{file}:{line}")");
+        }
+        InputText("Source root: ", source_root, sizeof(source_root));
+        if (IsItemHovered()) {
+            SetTooltip("Needed when the source files are not at the path the emulator was built\n"
+                       "from, so the graphics issue list can show the code. Set it to the folder\n"
+                       "that contains the 'src' directory.");
+        }
         Checkbox("Show frame dump popups even when collapsed", &frame_dump_render_on_collapse);
         if (IsItemHovered()) {
             SetTooltip("When a frame dump is collapsed, it will keep\n"
@@ -241,6 +262,8 @@ void L::DrawAdvanced() {
         if (Button("Save")) {
             Options.disassembler_cli_isa = disassembler_cli_isa;
             Options.disassembler_cli_spv = disassembler_cli_spv;
+            Options.source_editor_cli = source_editor_cli;
+            Options.source_root = source_root;
             Options.frame_dump_render_on_collapse = frame_dump_render_on_collapse;
             SaveIniSettingsToDisk(io.IniFilename);
             CloseCurrentPopup();
@@ -326,6 +349,30 @@ static void LoadSettings(const char* line) {
         dump_frame_count = i;
         return;
     }
+    if (sscanf(line, "show_gfx_badge=%d", &i) == 1) {
+        gfx_issues.show_badge = i != 0;
+        return;
+    }
+    if (sscanf(line, "show_gfx_issues=%d", &i) == 1) {
+        gfx_issues.open = i != 0;
+        return;
+    }
+    if (sscanf(line, "gfx_pause_on_new_error=%d", &i) == 1) {
+        gfx_issues.pause_on_new_error = i != 0;
+        return;
+    }
+    if (sscanf(line, "gfx_live_only=%d", &i) == 1) {
+        gfx_issues.live_only = i != 0;
+        return;
+    }
+    if (sscanf(line, "gfx_show_notices=%d", &i) == 1) {
+        gfx_issues.show_notices = i != 0;
+        return;
+    }
+    if (sscanf(line, "gfx_capture_logs=%d", &i) == 1) {
+        gfx_issues.capture_logs = i != 0;
+        return;
+    }
 }
 
 void L::SetupSettings() {
@@ -369,6 +416,12 @@ void L::SetupSettings() {
         buf->appendf("show_module_list=%d\n", module_list.open);
         buf->appendf("show_gpu_memory=%d\n", gpu_memory.open);
         buf->appendf("dump_frame_count=%d\n", dump_frame_count);
+        buf->appendf("show_gfx_badge=%d\n", gfx_issues.show_badge);
+        buf->appendf("show_gfx_issues=%d\n", gfx_issues.open);
+        buf->appendf("gfx_pause_on_new_error=%d\n", gfx_issues.pause_on_new_error);
+        buf->appendf("gfx_live_only=%d\n", gfx_issues.live_only);
+        buf->appendf("gfx_show_notices=%d\n", gfx_issues.show_notices);
+        buf->appendf("gfx_capture_logs=%d\n", gfx_issues.capture_logs);
         buf->append("\n");
         buf->appendf("[%s][CmdList]\n", handler->TypeName);
         Widget::CmdListViewer::SerializeConfig(buf);
@@ -387,7 +440,7 @@ void L::SetupSettings() {
 }
 
 bool L::ShouldKeepDrawing() {
-    return DebugState.IsShowingDebugMenuBar();
+    return DebugState.IsShowingDebugMenuBar() || gfx_issues.open;
 }
 
 void L::Draw() {
@@ -413,6 +466,15 @@ void L::Draw() {
             }
         }
     }
+
+    if (IsKeyPressed(ImGuiKey_F1, false) && io.KeyCtrl) {
+        if (io.KeyShift) {
+            gfx_issues.open ^= true;
+        } else {
+            gfx_issues.show_badge ^= true;
+        }
+    }
+    gfx_issues.Update();
 
     if (DebugState.IsGuestThreadsPaused()) {
         ImVec2 pos = ImVec2(10, 10);
@@ -454,11 +516,21 @@ void L::Draw() {
         End();
     }
 
+    if (gfx_issues.show_badge) {
+        gfx_issues.DrawBadge();
+    }
+
     if (DebugState.IsShowingDebugMenuBar()) {
         PushFont(io.Fonts->Fonts[IMGUI_FONT_MONO]);
         PushID("DevtoolsLayer");
         DrawAdvanced();
         PopID();
+        PopFont();
+    }
+
+    if (gfx_issues.open) {
+        PushFont(io.Fonts->Fonts[IMGUI_FONT_MONO]);
+        gfx_issues.Draw();
         PopFont();
     }
 

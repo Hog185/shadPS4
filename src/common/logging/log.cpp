@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -42,6 +43,12 @@ static std::array<std::unique_ptr<spdlog::logger>, NUM_LOG_CLASSES> ALL_LOGGERS{
 
 std::array<Level, NUM_LOG_CLASSES> g_class_levels{};
 
+static std::atomic<MessageObserver> g_message_observer{nullptr};
+
+void SetMessageObserver(MessageObserver observer) {
+    g_message_observer.store(observer, std::memory_order_release);
+}
+
 static spdlog::level ToSpdlog(Level l) {
     return static_cast<spdlog::level>(l);
 }
@@ -65,6 +72,9 @@ void VLog(Class log_class, Level level, const char* file, int line, const char* 
     fmt::memory_buffer msg;
     fmt::vformat_to(fmt::appender(msg), format, args);
     const std::string_view fn = std::string_view(func) == "operator()" ? "lambda" : func;
+    if (const auto observer = g_message_observer.load(std::memory_order_acquire)) {
+        observer(log_class, level, file, line, fn, std::string_view(msg.data(), msg.size()));
+    }
     logger->log(ToSpdlog(level), "[{}] <{}> ({}) {}:{} {}: {}", NameOf(log_class),
                 NameOf(ToSpdlog(level)), Common::GetCurrentThreadName(),
                 spdlog::source_loc::basename(file), line, fn,

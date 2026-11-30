@@ -31,6 +31,10 @@ void UpdateSinks();
 void UpdateLogLevels(std::string_view log_filter);
 void UpdateLogFlushLevel(std::string_view log_flush_level);
 
+using MessageObserver = void (*)(Class log_class, Level level, std::string_view file, int line,
+                                 std::string_view func, std::string_view message);
+void SetMessageObserver(MessageObserver observer);
+
 [[nodiscard]] inline bool ShouldLog(Class log_class, Level level) {
     return level >= g_class_levels[static_cast<std::size_t>(log_class)];
 }

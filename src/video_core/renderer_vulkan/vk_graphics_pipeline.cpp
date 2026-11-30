@@ -8,6 +8,7 @@
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
+#include "video_core/gfx_issue_tracker.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -382,6 +383,10 @@ GraphicsPipeline::GraphicsPipeline(
             LOG_WARNING(
                 Render_Vulkan,
                 "Unimplemented use of min/max blend op with blend factor not equal to one.");
+            GFX_ISSUE(Warning, IncorrectDraw,
+                      "Min/max blend op is used with a blend factor other than One. The console "
+                      "scales both operands by the factors first, Vulkan ignores them, so the "
+                      "blended colors differ. Applies to every draw using this pipeline.");
         }
     }
 

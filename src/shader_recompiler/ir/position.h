@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/runtime_info.h"
+#include "video_core/gfx_issue_tracker.h"
 
 namespace Shader::IR {
 
@@ -76,6 +77,10 @@ inline void ExportPosition(IREmitter& ir, const StageRuntimeInfo& stage,
     case Output::None:
         LOG_WARNING(Render_Recompiler, "The {} component of {} isn't mapped, skipping",
                     "xyzw"[comp], NameOf(attribute));
+        GFX_ISSUE(Warning, Shader,
+                  "The {} component of {} is not mapped to any output and is dropped, so the "
+                  "exported vertex data is incomplete.",
+                  "xyzw"[comp], NameOf(attribute));
         break;
     default:
         UNREACHABLE_MSG("Unhandled output {} on attribute {}", u32(output), NameOf(attribute));

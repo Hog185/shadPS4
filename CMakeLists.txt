@@ -788,6 +788,10 @@ set(DEV_TOOLS src/core/devtools/layer.cpp
               src/core/devtools/widget/frame_dump.h
               src/core/devtools/widget/frame_graph.cpp
               src/core/devtools/widget/frame_graph.h
+              src/core/devtools/widget/gfx_issues.cpp
+              src/core/devtools/widget/gfx_issues.h
+              src/core/devtools/widget/source_view.cpp
+              src/core/devtools/widget/source_view.h
               src/core/devtools/widget/gpu_memory.cpp
               src/core/devtools/widget/gpu_memory.h
               src/core/devtools/widget/imgui_memory_editor.h
@@ -1255,6 +1259,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/texture_cache/types.h
                src/video_core/cache_storage.cpp
                src/video_core/cache_storage.h
+               src/video_core/gfx_issue_tracker.cpp
+               src/video_core/gfx_issue_tracker.h
                src/video_core/page_manager.cpp
                src/video_core/page_manager.h
                src/video_core/renderdoc.cpp

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <source_location>
 #include <span>
 #include <unordered_map>
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -393,7 +394,8 @@ private:
     IR::U32 AlphaToMaskLevel(const IR::U32& packed, AmdGpu::ShaderExportFormat format);
     void ExportAlphaToMask(const IR::U32& level);
     IR::U32 ReplicateSampleMask(const IR::U32& mask, u32 log2_samples);
-    void LogMissingOpcode(const GcnInst& inst);
+    void LogMissingOpcode(const GcnInst& inst,
+                          std::source_location location = std::source_location::current());
 
     IR::VectorReg GetScratchVgpr(u32 offset);
 

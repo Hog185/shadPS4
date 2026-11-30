@@ -5,6 +5,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/ir/microinstruction.h"
+#include "video_core/gfx_issue_tracker.h"
 
 namespace Shader::Backend::SPIRV {
 
@@ -319,6 +320,10 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod
         } else {
             if (Sirit::ValidId(ms)) {
                 LOG_ERROR(Render_Recompiler, "image is not MS but ms operand is provided");
+                GFX_ISSUE(Warning, Shader,
+                          "A multisample index is supplied for an image that is not multisampled, "
+                          "so the image fetch carries an invalid Sample operand and returns "
+                          "undefined texels.");
             }
             operands.Add(spv::ImageOperandsMask::Lod, lod);
             operands.Add(spv::ImageOperandsMask::Sample, ms);

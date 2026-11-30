@@ -21,6 +21,7 @@
 #include "common/path_util.h"
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
+#include "video_core/gfx_issue_tracker.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 #ifdef __APPLE__
@@ -52,9 +53,22 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL DebugUtilsCallback(
         level = Common::Log::Level::Info;
     }
 
-    LOG_GENERIC(Render_Vulkan, level, "{}: {}",
-                callback_data->pMessageIdName ? callback_data->pMessageIdName : "<null>",
-                callback_data->pMessage ? callback_data->pMessage : "<null>");
+    const char* const message_id =
+        callback_data->pMessageIdName ? callback_data->pMessageIdName : "<null>";
+    const char* const message = callback_data->pMessage ? callback_data->pMessage : "<null>";
+
+    if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eError) {
+        GfxDebug::ReportValidation(GfxDebug::Severity::Error, {__FILE__, __LINE__, __func__},
+                                   message_id, message);
+    } else if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning) {
+        const bool is_performance = bool(type & vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance);
+        GfxDebug::ReportValidation(is_performance ? GfxDebug::Severity::Notice
+                                                  : GfxDebug::Severity::Warning,
+                                   {__FILE__, __LINE__, __func__}, message_id, message);
+    }
+
+    const GfxDebug::ScopedLogSuppression already_reported;
+    LOG_GENERIC(Render_Vulkan, level, "{}: {}", message_id, message);
 
     return VK_FALSE;
 }

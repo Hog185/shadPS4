@@ -7,6 +7,7 @@
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/ir/reinterpret.h"
 #include "video_core/amdgpu/resource.h"
+#include "video_core/gfx_issue_tracker.h"
 
 namespace Shader::Optimization {
 
@@ -214,6 +215,9 @@ static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) 
 
     if (data_format == AmdGpu::DataFormat::FormatInvalid) {
         LOG_WARNING(Render_Recompiler, "Skipping lowering for null buffer sharp");
+        GFX_ISSUE(Notice, Shader,
+                  "A typed buffer access goes through a null buffer sharp, so its loads are "
+                  "replaced by zero and its stores are dropped.");
         if (IsBufferFormatLoad(inst)) {
             inst.ReplaceUsesWithAndRemove(
                 ir.CompositeConstruct(ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f)));

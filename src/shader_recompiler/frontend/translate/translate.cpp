@@ -15,6 +15,7 @@
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/resource.h"
+#include "video_core/gfx_issue_tracker.h"
 
 #include <algorithm>
 #include <numbers>
@@ -578,10 +579,16 @@ T Translator::GetSrc16(const InstOperand& operand) {
         break;
     case OperandField::Sdwa:
         LOG_ERROR(Render_Recompiler, "unhandled SDWA");
+        GFX_ISSUE(Error, Shader,
+                  "SDWA operand selection is not implemented and the operand is replaced by 0, so "
+                  "the shader computes wrong values.");
         value = get_imm(0U);
         break;
     case OperandField::Dpp:
         LOG_ERROR(Render_Recompiler, "unhandled DPP");
+        GFX_ISSUE(Error, Shader,
+                  "DPP cross-lane operand selection is not implemented and the operand is "
+                  "replaced by 0, so the shader computes wrong values.");
         value = get_imm(0U);
         break;
     case OperandField::VccLo:
@@ -1224,10 +1231,18 @@ void Translator::EmitFetch(const GcnInst& inst) {
     }
 }
 
-void Translator::LogMissingOpcode(const GcnInst& inst) {
+void Translator::LogMissingOpcode(const GcnInst& inst, std::source_location location) {
     LOG_ERROR(Render_Recompiler, "Unknown opcode {} ({}, category = {})",
               magic_enum::enum_name(inst.opcode), u32(inst.opcode),
               magic_enum::enum_name(inst.category));
+    GfxDebug::ReportKeyed(GfxDebug::Severity::Error, GfxDebug::Category::Shader,
+                          {location.file_name(), static_cast<int>(location.line()),
+                           location.function_name(), "LogMissingOpcode"},
+                          magic_enum::enum_name(inst.opcode),
+                          "GCN opcode {} ({}) has no translation in this {} switch, so the "
+                          "instruction is dropped and the shader computes wrong results.",
+                          magic_enum::enum_name(inst.opcode), u32(inst.opcode),
+                          magic_enum::enum_name(inst.category));
     info.translation_failed = true;
 }
 

@@ -13,6 +13,7 @@
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/amdgpu/resource.h"
+#include "video_core/gfx_issue_tracker.h"
 
 namespace Shader::Optimization {
 namespace {
@@ -174,6 +175,9 @@ SharpLocation SharpLocationFromSource(const IR::Inst* inst) {
     }
     if (location == 0) {
         LOG_WARNING(Render_Recompiler, "Sharp source was not flatenned");
+        GFX_ISSUE(Warning, Shader,
+                  "A resource sharp could not be traced back to the flattened user data, so the "
+                  "shader may read the wrong texture or buffer.");
         return UNKNOWN_LOCATION;
     }
     return location;

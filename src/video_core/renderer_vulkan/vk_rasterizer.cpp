@@ -10,6 +10,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/gfx_issue_tracker.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -68,6 +69,9 @@ bool Rasterizer::FilterDraw() {
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::FmaskDecompress) {
         // TODO: check for a valid MRT1 to promote the draw to the resolve pass.
         LOG_TRACE(Render_Vulkan, "FMask decompression pass skipped");
+        GFX_ISSUE(Notice, IncorrectDraw,
+                  "The FMask decompress pass is skipped (TODO in FilterDraw). Multisampled "
+                  "surfaces that depend on it may resolve incorrectly.");
         ScopedMarkerInsert("FmaskDecompress");
         EliminateFastClear();
         return false;
@@ -112,6 +116,10 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     const auto& regs = liverpool->regs;
     if (regs.color_control.degamma_enable) {
         LOG_WARNING(Render_Vulkan, "Color buffers require gamma correction");
+        GFX_ISSUE(Warning, IncorrectDraw,
+                  "Color buffers require gamma correction (CB_COLOR_CONTROL.DEGAMMA_ENABLE), "
+                  "which is not implemented, so blended and output colors differ from the "
+                  "console.");
     }
 
     const bool skip_cb_binding =
@@ -187,6 +195,7 @@ void Rasterizer::EliminateFastClear() {
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
+    GFX_SCOPE();
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
@@ -198,6 +207,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     const auto& regs = liverpool->regs;
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
     if (!pipeline) {
+        GfxDebug::CountDroppedDraw();
         return;
     }
 
@@ -243,6 +253,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
     RENDERER_TRACE;
+    GFX_SCOPE();
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
@@ -258,6 +269,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     };
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
+        GfxDebug::CountDroppedDraw();
         return;
     }
 
@@ -324,6 +336,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
 void Rasterizer::DispatchDirect() {
     RENDERER_TRACE;
+    GFX_SCOPE();
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
@@ -331,6 +344,7 @@ void Rasterizer::DispatchDirect() {
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
+        GfxDebug::CountDroppedDraw();
         return;
     }
 
@@ -360,6 +374,7 @@ void Rasterizer::DispatchDirect() {
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     RENDERER_TRACE;
+    GFX_SCOPE();
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
@@ -367,6 +382,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
+        GfxDebug::CountDroppedDraw();
         return;
     }
 
@@ -429,6 +445,7 @@ void Rasterizer::OnFence() {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
+    GFX_SCOPE();
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
         return false;
@@ -463,6 +480,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
 }
 
 void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
+    GFX_SCOPE();
     const auto& regs = liverpool->regs;
     VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
     VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
@@ -521,6 +539,17 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
     // Map buffers for merged ranges
     for (auto& range : ranges_merged) {
         const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
+        if (size == 0) {
+            GFX_ISSUE(Warning, IncorrectDraw,
+                      "Vertex buffer at {:#x} ({} bytes declared) is not mapped in guest memory, "
+                      "so its attributes read as zero and the geometry collapses.",
+                      range.base_address, range.GetSize());
+        } else if (size < range.GetSize()) {
+            GFX_ISSUE(Notice, Buffer,
+                      "Vertex buffer at {:#x} declares {} bytes but only {} are mapped in guest "
+                      "memory. Vertices read past the mapped part come out as zero.",
+                      range.base_address, range.GetSize(), size);
+        }
         std::tie(range.buffer, range.offset) = buffer_cache.ObtainBuffer(range.base_address, size);
         needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
         bound_buffers.emplace_back(range.buffer, range.offset, size,
@@ -544,6 +573,10 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
             host_offsets.push_back(host_buffer_info->offset + buffer.base_address -
                                    host_buffer_info->base_address);
         } else {
+            GFX_ISSUE(Notice, Buffer,
+                      "Vertex buffer binding {} is null or empty (address {:#x}, size {}), so "
+                      "its attributes read as zero.",
+                      host_buffers.size(), buffer.base_address, buffer.GetSize());
             host_buffers.emplace_back(VK_NULL_HANDLE);
             host_offsets.push_back(0);
         }
@@ -577,6 +610,20 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
     const u64 requested_size = u64(num_indices) * index_size;
     const u64 mapped_size =
         base_address != 0 ? memory->ClampRangeSize(index_address, requested_size) : 0;
+    if (requested_size != 0) {
+        if (base_address == 0) {
+            GFX_ISSUE(Error, IncorrectDraw,
+                      "Indexed draw of {} indices has a null index buffer address, so every "
+                      "index reads as 0 and the geometry collapses onto one vertex.",
+                      num_indices);
+        } else if (!is_indirect && mapped_size < requested_size) {
+            GFX_ISSUE(Warning, IncorrectDraw,
+                      "Only {} of the {} index bytes this draw reads are mapped in guest memory "
+                      "(index buffer at {:#x}), so the missing indices read as 0 and the geometry "
+                      "is corrupted.",
+                      mapped_size, requested_size, index_address);
+        }
+    }
     u32 index_buffer_size = static_cast<u32>(Common::AlignDown(mapped_size, index_size));
     vk::Buffer index_buffer{};
     u64 buffer_offset{};
@@ -781,6 +828,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data) {
+    GFX_SCOPE();
     const u64 alignment = instance.StorageMinAlignment();
     for (const auto& desc : stage.buffers) {
         const auto src_access =
@@ -838,6 +886,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         } else {
             const auto vsharp = desc.GetSharp(stage);
             if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
+                GFX_ISSUE(Notice, Buffer,
+                          "Shader {:#x} has a buffer bound with a null or empty V# (address "
+                          "{:#x}, size {}); reads from it return zero",
+                          stage.pgm_hash, vsharp.base_address, vsharp.GetSize());
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
                 const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
@@ -883,6 +935,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
 }
 
 void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding) {
+    GFX_SCOPE();
     const u32 first_image_idx = image_infos.size();
     // To emulate storing to explicit mip levels, build a descriptor array with each mip level.
     boost::container::small_vector<u32, 8> image_descriptor_array_sizes;
@@ -893,6 +946,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         const auto data_fmt = tsharp.GetDataFmt();
         const auto num_fmt = tsharp.GetNumberFmt();
         if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
+            GFX_ISSUE(Notice, Texture,
+                      "Shader {:#x} has an image bound with a null or invalid T# (address {:#x}, "
+                      "data format {}); the shader samples a dummy texture instead",
+                      stage.pgm_hash, tsharp.Address(), static_cast<u32>(data_fmt));
             image_bindings[num_images++].image_id = {};
             image_descriptor_array_sizes.push_back(1);
             continue;
@@ -1095,6 +1152,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         if (image->binding.is_bound) {
             ASSERT_MSG(!image->binding.force_general,
                        "Having image both as storage and render target is unsupported");
+            if (!instance.IsAttachmentFeedbackLoopLayoutSupported()) {
+                GFX_ISSUE(Warning, IncorrectDraw,
+                          "This draw samples a render target that it also writes, and the GPU "
+                          "lacks VK_EXT_attachment_feedback_loop_layout, so the General layout is "
+                          "used. Reading a target while writing it gives undefined results.");
+            }
             runtime.FlushBarriers();
             needs_barrier |=
                 runtime.Transit(image,
@@ -1390,6 +1453,11 @@ void Rasterizer::UpdateViewportScissorState() const {
         (regs.window_offset.window_x_offset != 0 || regs.window_offset.window_y_offset != 0)) {
         LOG_ERROR(Render_Vulkan,
                   "PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE support is not yet implemented.");
+        GFX_ISSUE(Warning, IncorrectDraw,
+                  "Window offset ({}, {}) (PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE) is not "
+                  "implemented and is ignored, so this draw lands shifted from where the console "
+                  "puts it.",
+                  regs.window_offset.window_x_offset, regs.window_offset.window_y_offset);
     }
 
     const auto& vp_ctl = regs.viewport_control;
@@ -1418,6 +1486,13 @@ void Rasterizer::UpdateViewportScissorState() const {
         }
 
         if (!instance.IsDepthRangeUnrestrictedSupported()) {
+            if (viewport.minDepth < 0.f || viewport.maxDepth > 1.f) {
+                GFX_ISSUE(Warning, IncorrectDraw,
+                          "Viewport {} uses the depth range [{}, {}] outside [0, 1] and this GPU "
+                          "lacks unrestricted depth ranges, so it is clamped. Depth values differ "
+                          "from the console.",
+                          i, viewport.minDepth, viewport.maxDepth);
+            }
             // Unrestricted depth range not supported by device. Restrict to valid range.
             viewport.minDepth = std::max(viewport.minDepth, 0.f);
             viewport.maxDepth = std::min(viewport.maxDepth, 1.f);
@@ -1443,6 +1518,14 @@ void Rasterizer::UpdateViewportScissorState() const {
             viewport.height = yscale * 2.0f;
         }
 
+        if (!std::isfinite(viewport.x) || !std::isfinite(viewport.y) ||
+            !std::isfinite(viewport.width) || !std::isfinite(viewport.height) ||
+            !std::isfinite(viewport.minDepth) || !std::isfinite(viewport.maxDepth)) {
+            GFX_ISSUE(Error, IncorrectDraw,
+                      "Viewport {} contains a NaN or infinite value (x={}, y={}, width={}, "
+                      "height={}), so the draw is clipped or rasterized unpredictably.",
+                      i, viewport.x, viewport.y, viewport.width, viewport.height);
+        }
         viewports.push_back(viewport);
 
         auto vp_scsr = scsr;
@@ -1463,6 +1546,17 @@ void Rasterizer::UpdateViewportScissorState() const {
     }
 
     if (viewports.empty()) {
+        if (!vp_ctl.xscale_enable) {
+            GFX_ISSUE(Warning, IncorrectDraw,
+                      "The viewport transform is disabled (the shader outputs screen-space "
+                      "positions) but the x scale register is unset, and the loop above skips "
+                      "zero-scale viewports. An empty 1x1 viewport is substituted, so every "
+                      "primitive of this draw is clipped away.");
+        } else {
+            GFX_ISSUE(Warning, IncorrectDraw,
+                      "No viewport has a non-zero x scale, so an empty 1x1 viewport is "
+                      "substituted and every primitive of this draw is clipped away.");
+        }
         // Vulkan requires providing at least one viewport.
         constexpr vk::Viewport empty_viewport = {
             .x = -1.0f,

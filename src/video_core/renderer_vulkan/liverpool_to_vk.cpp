@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/number_utils.h"
 #include "video_core/amdgpu/pixel_format.h"
+#include "video_core/gfx_issue_tracker.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 
 #include <magic_enum/magic_enum.hpp>
@@ -38,6 +39,9 @@ vk::StencilOp StencilOp(AmdGpu::StencilFunc op) {
     case AmdGpu::StencilFunc::Ones:
         LOG_WARNING(Render_Vulkan, "Unsupported stencil op {}, using Replace.",
                     static_cast<u32>(op));
+        GFX_ISSUE(Warning, IncorrectDraw,
+                  "Stencil op Ones (set every bit) has no Vulkan equivalent, so Replace is used. "
+                  "Stencil values written by this draw differ from the console.");
         return vk::StencilOp::eReplace;
     case AmdGpu::StencilFunc::And:
     case AmdGpu::StencilFunc::Or:
@@ -48,6 +52,10 @@ vk::StencilOp StencilOp(AmdGpu::StencilFunc op) {
         // Bitwise stencil operations have no Vulkan equivalent; eKeep is the safest fallback.
         LOG_WARNING(Render_Vulkan, "Unsupported bitwise stencil op {}, using Keep.",
                     static_cast<u32>(op));
+        GFX_ISSUE(Warning, IncorrectDraw,
+                  "Bitwise stencil op {} has no Vulkan equivalent, so Keep is used. The stencil "
+                  "buffer is left unmodified where the console would have changed it.",
+                  magic_enum::enum_name(op));
         return vk::StencilOp::eKeep;
     default:
         UNREACHABLE();
@@ -123,6 +131,9 @@ vk::PrimitiveTopology PrimitiveType(AmdGpu::PrimitiveType type) {
         return vk::PrimitiveTopology::eTriangleStrip;
     case AmdGpu::PrimitiveType::QuadStrip:
         LOG_WARNING(Render_Vulkan, "Unimplemented primitive type, using TriangleStrip.");
+        GFX_ISSUE(Warning, IncorrectDraw,
+                  "Primitive type QuadStrip is not implemented and is drawn as a TriangleStrip, "
+                  "so the geometry is connected wrongly.");
         return vk::PrimitiveTopology::eTriangleStrip;
     case AmdGpu::PrimitiveType::AdjLineList:
         return vk::PrimitiveTopology::eLineListWithAdjacency;
@@ -300,6 +311,9 @@ vk::LogicOp LogicOp(AmdGpu::ColorControl::LogicOp logic_op) {
     case LogicOp::BrushXor:
         LOG_WARNING(Render_Vulkan, "Unimplemented logic op {:#x}, using closest equivalent",
                     u32(logic_op));
+        GFX_ISSUE(Warning, IncorrectDraw,
+                  "Logic op BrushXor is not implemented and plain Xor is used, so the framebuffer "
+                  "logic op produces different colors than the console.");
         [[fallthrough]];
     case LogicOp::Xor:
         return vk::LogicOp::eXor;
@@ -339,12 +353,19 @@ vk::SamplerAddressMode ClampMode(AmdGpu::ClampMode mode) {
     case AmdGpu::ClampMode::MirrorOnceBorder:
         LOG_WARNING(Render_Vulkan, "Unimplemented clamp mode {}, using closest equivalent.",
                     static_cast<u32>(mode));
+        GFX_ISSUE(Warning, IncorrectDraw,
+                  "Sampler clamp mode {} is not implemented and MirrorClampToEdge is used, so "
+                  "texture borders are sampled differently than on the console.",
+                  magic_enum::enum_name(mode));
         [[fallthrough]];
     case AmdGpu::ClampMode::MirrorOnceLastTexel:
         return vk::SamplerAddressMode::eMirrorClampToEdge;
     case AmdGpu::ClampMode::ClampHalfBorder:
         LOG_WARNING(Render_Vulkan, "Unimplemented clamp mode {}, using closest equivalent.",
                     static_cast<u32>(mode));
+        GFX_ISSUE(Warning, IncorrectDraw,
+                  "Sampler clamp mode ClampHalfBorder is not implemented and ClampToBorder is "
+                  "used, so texture borders are sampled differently than on the console.");
         [[fallthrough]];
     case AmdGpu::ClampMode::ClampBorder:
         return vk::SamplerAddressMode::eClampToBorder;
@@ -1151,6 +1172,10 @@ vk::ClearValue ColorBufferClearValue(const AmdGpu::ColorBuffer& color_buffer) {
         break;
     default:
         LOG_ERROR(Render_Vulkan, "Unsupported color buffer format: {}", format);
+        GFX_ISSUE(Error, IncorrectDraw,
+                  "Color buffer format {} has no clear-value conversion, so the clear color "
+                  "is never set and this buffer clears to the wrong color.",
+                  format);
         break;
     }
 

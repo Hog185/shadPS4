@@ -4,5 +4,6 @@ R"(
 * If you hold shift, you can move the window without docking it.
 * You don't need to close every window you open. When a parent window is closed, all its children will be closed too.
 * If you want to inspect or compare more than 1 frame dump without undocking, there's a option to keep showing opened popups even when in hide/minimize the frame dump window.
+* Ctrl+F1 toggles the graphics health badge below the FPS counter. It turns orange or red when a draw runs with wrong or approximated state, or is dropped. Click it (or press Ctrl+Shift+F1) to open the issue list. Selecting an issue shows the emulator code at fault, highlighted, with the call chain and the shaders involved. The Flagged draws tab lists the individual draws that were affected. Double-click a row to open that line in your editor (set the command in Options).
 * To use the disassembly viewer, you need to set up a cli to use a external disassembler and use "{src}" as a placeholder for the source code file, e.g. dis.exe --some-opt "{src}"
 )"
